@@ -40,6 +40,13 @@ def test_real_mcp_to_integrated_commit(tmp_path):
         names={t["name"] for t in req("tools/list",{})["tools"]}
         assert "submit_candidate" in names and "exec" not in names
         assert call("memory_brief")["project"]=="Demo"
+        assert call("aidford_context")["project"]=="Demo"
+        assert call("aidford_grep",{"query":"def answer"})["matches"][0]["path"]=="src/app.py"
+        assert call("aidford_read",{"paths":["src/app.py"]})["files"][0]["text"]=="def answer(): return 0"
+        assert "aidford_run" not in names
+        run=call("aidford_checkpoint",{"run_id":"browser01","summary":"Started","next_steps":["Continue"],"job_ids":[],"expected_revision":0})
+        assert run["revision"]==1
+        assert call("aidford_resume",{"run_id":"browser01"})["checkpoint"]["summary"]=="Started"
         lease=call("claim_contract",{"task_id":"task1"}); f=lease["fence"]
         src=call("read_file",{"path":"src/app.py","task_id":"task1","fence":f})
         call("write_file",{"task_id":"task1","fence":f,"path":"tests/test_app.py","text":"pass"},True)

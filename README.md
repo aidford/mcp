@@ -82,3 +82,7 @@ The listener is loopback-only; this is not a public OAuth endpoint. For remote
 ChatGPT use a supported secure tunnel with its own authorization and stdio.
 session_ping, session_registry and session_events expose confirmed activity
 and cursor-based events, not inferred online presence.
+
+## Browser-first gateway
+
+See [Browser ChatGPT gateway](docs/BROWSER-CHATGPT.md) for the 0.3.0 multi-project context, execution, checkpoint and resume workflow.
