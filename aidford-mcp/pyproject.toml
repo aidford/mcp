@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "aidford-mcp"
+version = "0.1.0"
+description = "Standalone project-scoped MCP development tools"
+requires-python = ">=3.11"
+dependencies = ["aidford-core==0.1.0", "mcp>=1.12,<2"]
+[project.scripts]
+aidford-mcp = "aidford_mcp.cli:main"
+[tool.setuptools.packages.find]
+include = ["aidford_mcp*"]
