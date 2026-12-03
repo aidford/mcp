@@ -4,3 +4,6 @@
 **/*.egg-info/
 *.sqlite*
 .env
+
+**/build/
+**/dist/

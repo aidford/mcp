@@ -1,0 +1,53 @@
+import asyncio,os,secrets,socket,subprocess,sys,time
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from aidford_core.workspace import Workspace
+from aidford_core.gates import git
+
+def test_real_http_sessions(tmp_path):
+    r=tmp_path/"repo";r.mkdir()
+    git(r,"init");git(r,"config","user.name","Fixture");git(r,"config","user.email","fixture@example.invalid")
+    (r/"app.py").write_text("answer=0\n");git(r,"add",".");git(r,"commit","-m","fixture")
+    w=Workspace(r,"Demo",tmp_path/"data");w.init_notes()
+    processes=[]
+    def start(id,role):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        url=f"http://127.0.0.1:{port}/mcp"
+        credential=secrets.token_urlsafe(32)
+        p=subprocess.Popen([sys.executable,"-m","aidford_mcp.cli","--repo",str(r),"--project","Demo","--data",str(w.data),"serve","--session",id,"--role",role,"--transport","streamable-http","--port",str(port)],env=dict(os.environ,AIDFORD_MCP_HTTP_TOKEN=credential),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        processes.append(p)
+        for _ in range(60):
+            if p.poll() is not None:raise RuntimeError("HTTP MCP exited")
+            try:
+                with httpx.Client(timeout=1,trust_env=False) as c:
+                    if c.get(url).status_code==401:break
+            except httpx.HTTPError:pass
+            time.sleep(.2)
+        else:raise RuntimeError("HTTP MCP not listening")
+        return url,{"Authorization":"Bearer "+credential}
+    async def run(a,b):
+        async with streamablehttp_client(a[0],headers=a[1]) as (ar,aw,_):
+            async with ClientSession(ar,aw) as worker:
+                await worker.initialize()
+                res=await worker.call_tool("memory_handoff",{"text":"fixture evidence"})
+                assert not res.isError,res
+                async with streamablehttp_client(b[0],headers=b[1]) as (br,bw,_):
+                    async with ClientSession(br,bw) as observer:
+                        await observer.initialize()
+                        result=await observer.call_tool("memory_brief",{})
+                        assert not result.isError and "fixture evidence" in str(result)
+                        deny=await observer.call_tool("memory_handoff",{"text":"forbidden"})
+                        assert deny.isError
+                        reg=await observer.call_tool("session_registry",{})
+                        assert not reg.isError and "worker-a" in str(reg) and "observer-b" in str(reg)
+                        events=await observer.call_tool("session_events",{"since":0})
+                        assert not events.isError and "next_since" in str(events)
+    try:
+        a=start("worker-a","worker");b=start("observer-b","observer")
+        asyncio.run(run(a,b))
+    finally:
+        for p in processes:
+            p.terminate()
+            p.wait(timeout=15)

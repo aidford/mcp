@@ -5,9 +5,9 @@ from aidford_core.contracts import SessionContract
 from aidford_core.workspace import Workspace
 from aidford_core.gates import git
 
-def server(workspace, session):
+def server(workspace, session, port=8000):
     from mcp.server.fastmcp import FastMCP
-    mcp=FastMCP("Aidford MCP")
+    mcp=FastMCP("Aidford MCP",host="127.0.0.1",port=port)
     w=workspace
     from aidford_core.jobs import CandidateJobs
     jobs=CandidateJobs(w,session.id)
@@ -19,6 +19,21 @@ def server(workspace, session):
     def scoped(path):
         if not path.startswith(f"Проекты/{w.project}/"): raise PermissionError("outside project memory")
         return path
+    @mcp.tool()
+    def session_ping()->dict:
+        """Confirm this session is connected. Heartbeat is evidence, not a claim of active work."""
+        w.state.register(session)
+        return {"session":session.model_dump(),"status":"confirmed"}
+    @mcp.tool()
+    def session_events(since:int=0)->dict:
+        """Read actual workspace events in pages of 100; use next_since for subsequent calls."""
+        if since<0:raise ValueError("negative cursor")
+        rows=w.state.events(since)
+        return {"events":rows,"next_since":rows[-1]["seq"] if rows else since,"possibly_more":len(rows)==100}
+    @mcp.tool()
+    def session_registry()->list:
+        """Show last confirmed contact for each session, not inferred online status."""
+        return w.state.sessions()
     @mcp.tool()
     def memory_brief() -> dict:
         """Start or resume work: current project memory and open contracts."""
@@ -176,6 +191,8 @@ def args_parser():
     serve.add_argument("--session",default=None)
     serve.add_argument("--role",choices=["worker","observer"],default="worker")
     serve.add_argument("--provider",default="local-mcp")
+    serve.add_argument("--transport",choices=["stdio","streamable-http"],default="stdio")
+    serve.add_argument("--port",type=int,default=8000)
     c=sub.add_parser("contract")
     c.add_argument("id"); c.add_argument("--goal",required=True)
     c.add_argument("--scope",action="append",required=True)
@@ -197,7 +214,12 @@ def main(argv=None):
     if a.command=="serve":
         session=SessionContract(id=a.session or ("mcp-"+uuid.uuid4().hex),provider=a.provider,project=w.project,role=a.role)
         w.state.register(session)
-        server(w,session).run(transport="stdio")
+        mcp=server(w,session,a.port)
+        if a.transport=="stdio":
+            mcp.run(transport="stdio")
+        else:
+            from .transport import serve_local_http
+            serve_local_http(mcp,a.port)
         return
     if a.command=="init":
         w.init_notes()

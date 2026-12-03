@@ -69,3 +69,16 @@ The MCP can search code and notes, edit a scoped worktree, verify tests and reta
 ```
 
 **Preview:** one trusted Git project per instance, Python/pytest gates, local owner approval. Tests run with local user permissions, not in a security sandbox. The development example is illustrative; local MCP-to-Git and asynchronous verification were tested, but the ChatGPT connection was not.
+
+## Local HTTP clients (optional)
+
+The default transport is stdio. To connect a local Streamable HTTP client, set a
+random ASCII bearer credential of at least 32 characters in your local
+AIDFORD_MCP_HTTP_TOKEN environment variable (never commit it), then run
+the same serve command with --transport streamable-http --port 8000.
+Configure the client with http://127.0.0.1:8000/mcp and that bearer credential.
+Use a separate instance, port, credential and session ID for each client identity.
+The listener is loopback-only; this is not a public OAuth endpoint. For remote
+ChatGPT use a supported secure tunnel with its own authorization and stdio.
+session_ping, session_registry and session_events expose confirmed activity
+and cursor-based events, not inferred online presence.
