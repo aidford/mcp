@@ -9,7 +9,7 @@ if (!(Test-Path (Join-Path $dest 'Scripts\python.exe'))) {
     if ($LASTEXITCODE) { throw 'venv creation failed' }
 }
 $python = Join-Path $dest 'Scripts\python.exe'
-& $python -m pip install --disable-pip-version-check "$core[test]" $root
+& $python -m pip install --disable-pip-version-check "$core[test,analysis]" $root
 if ($LASTEXITCODE) { throw 'Installation failed' }
 & (Join-Path $dest 'Scripts\aidford-mcp.exe') --help
 if ($LASTEXITCODE) { throw 'Smoke check failed' }

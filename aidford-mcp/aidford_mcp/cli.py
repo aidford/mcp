@@ -9,6 +9,11 @@ def server(workspace, session):
     from mcp.server.fastmcp import FastMCP
     mcp=FastMCP("Aidford MCP")
     w=workspace
+    from aidford_core.jobs import CandidateJobs
+    jobs=CandidateJobs(w,session.id)
+    from aidford_core.proposals import Proposals, DraftTest
+    proposals=Proposals(w)
+    if session.role=="worker":jobs.recover()
     def writable():
         if session.role != "worker": raise PermissionError("read-only session")
     def scoped(path):
@@ -41,6 +46,24 @@ def server(workspace, session):
         writable()
         return w.memory.handoff(w.project,text,session.id)
     @mcp.tool()
+    def memory_list()->list:
+        """List allowed notes and current versions."""
+        return w.memory.list(w.project)
+    @mcp.tool()
+    def memory_graph()->list:
+        """Return explicit links from the project's Markdown notes."""
+        return w.memory.graph(w.project)
+    @mcp.tool()
+    def task_move(path:str,column:str,version:str)->dict:
+        """Move a project card using its current version."""
+        writable()
+        return w.memory.task_move(scoped(path),column,session.id,w.project,version)
+    @mcp.tool()
+    def task_set(path:str,property:str,value:str|int|list[str]|None,version:str)->dict:
+        """Update due, pos or tags of a card; reject stale versions."""
+        writable()
+        return w.memory.task_set(scoped(path),property,value,session.id,w.project,version)
+    @mcp.tool()
     def task_list()->list:
         """List human-readable project cards."""
         return w.memory.tasks(w.project)
@@ -68,6 +91,15 @@ def server(workspace, session):
     def read_file(path:str,task_id:str|None=None,fence:int|None=None)->dict:
         """Read source and SHA256. Optional task lease selects isolated worktree."""
         return w.read_source(path,task_id,session.id,fence)
+    @mcp.tool()
+    def propose_contract(task_id:str,goal:str,scope:list[str],existing_tests:list[str]|None=None,draft_tests:list[dict[str,str]]|None=None)->dict:
+        """Propose a scoped coding task and optional new pytest files. Only local owner approval makes it executable."""
+        writable()
+        return proposals.create(task_id,goal,scope,existing_tests or [],[DraftTest.model_validate(t) for t in draft_tests or []],session.id)
+    @mcp.tool()
+    def list_proposals()->list:
+        """List pending owner decisions and exact approval digests."""
+        return proposals.list()
     @mcp.tool()
     def contracts()->list:
         """List approved contracts with actual state. Do not infer acceptance."""
@@ -97,10 +129,40 @@ def server(workspace, session):
         if session.role!="worker": raise PermissionError("worker only")
         return w.submit(task_id,session.id,fence)
     @mcp.tool()
+    def start_candidate(task_id:str,fence:int)->dict:
+        """Start local verification without blocking a short MCP request. Poll candidate_status."""
+        writable()
+        return jobs.start(task_id,fence)
+    @mcp.tool()
+    def candidate_status(job_id:str)->dict:
+        """Get actual local candidate job status, including evidence when finished."""
+        jobs.recover()
+        return jobs.status(job_id)
+    @mcp.tool()
     def fail_contract(task_id:str,fence:int,kind:str,detail:str="")->str:
         """Return lease on quota/network/quality failure without claiming success."""
         w.state.fail(task_id,session.id,fence,kind,detail)
         return "recorded"
+    @mcp.tool()
+    def checkpoint(task_id:str,fence:int,summary:str,artifacts:list[str]|None=None)->dict:
+        """Save a compact recovery checkpoint for the current lease. No raw logs."""
+        writable()
+        return w.state.checkpoint(task_id,session.id,fence,summary,artifacts or [])
+    @mcp.tool()
+    def project_index_status()->dict:
+        """Report the Git revision indexed and whether it is current."""
+        from aidford_core.dna import ProjectIndex
+        return ProjectIndex(w).status()
+    @mcp.tool()
+    def project_search(query:str,limit:int=10)->list:
+        """Search previously indexed source facts with revision provenance."""
+        from aidford_core.dna import ProjectIndex
+        return ProjectIndex(w).search(query,limit)
+    @mcp.tool()
+    def project_impact(path:str)->dict:
+        """Show static Python import candidates, not a complete call graph."""
+        from aidford_core.dna import ProjectIndex
+        return ProjectIndex(w).impact(path)
     return mcp
 
 def args_parser():
@@ -123,6 +185,10 @@ def args_parser():
     r.add_argument("id"); r.add_argument("sha"); r.add_argument("--reason",required=True); r.add_argument("--reject",action="store_true")
     i=sub.add_parser("integrate"); i.add_argument("id")
     sub.add_parser("status")
+    sub.add_parser("index")
+    sub.add_parser("proposals")
+    q=sub.add_parser("proposal"); q.add_argument("id")
+    q=sub.add_parser("approve"); q.add_argument("id"); q.add_argument("digest")
     return p
 
 def main(argv=None):
@@ -136,6 +202,15 @@ def main(argv=None):
     if a.command=="init":
         w.init_notes()
         result={"project":w.project,"repo":str(w.repo),"notes":str(w.memory.root),"status":"initialized"}
+    elif a.command in {"proposals","proposal","approve"}:
+        from aidford_core.proposals import Proposals
+        proposals=Proposals(w)
+        if a.command=="proposals":result=proposals.list()
+        elif a.command=="proposal":result=proposals.get(a.id)
+        else:result=proposals.approve(a.id,a.digest)
+    elif a.command=="index":
+        from aidford_core.dna import ProjectIndex
+        result=ProjectIndex(w).refresh()
     elif a.command=="contract": result=w.contract(a.id,a.goal,a.scope,a.test,not a.no_red).model_dump()
     elif a.command=="review": w.review(a.id,a.sha,a.reason,not a.reject); result=w.state.get(a.id)
     elif a.command=="integrate": result={"integrated_sha":w.integrate(a.id)}

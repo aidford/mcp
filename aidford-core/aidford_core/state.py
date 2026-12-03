@@ -18,6 +18,10 @@ class State:
             CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, body TEXT NOT NULL, available_after REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, kind TEXT NOT NULL, task TEXT, actor TEXT, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS checkpoints(task TEXT NOT NULL, fence INTEGER NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task,fence));
+            CREATE TABLE IF NOT EXISTS integrations(task TEXT PRIMARY KEY, sha TEXT NOT NULL, at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS controls(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS model_outcomes(seq INTEGER PRIMARY KEY,model TEXT NOT NULL,kind TEXT NOT NULL,seconds REAL NOT NULL,at REAL NOT NULL);
             """)
     @contextmanager
     def tx(self):
@@ -136,4 +140,78 @@ class State:
             if policy=="local_only" and not m.local: continue
             if policy in {"strict_free","local_only"} and not (m.local or m.verified_free): continue
             eligible.append(m)
-        return sorted(eligible,key=lambda m:(-m.quality,m.id))
+        stats={}
+        for r in self.outcomes():
+            stats.setdefault(r["model"],{})[r["kind"]]=r["count"]
+        def score(m):
+            h=stats.get(m.id,{})
+            good=h.get("candidate",0); bad=h.get("quality",0)
+            # Bayesian shrinkage toward configured prior; infrastructure failures do not reduce quality.
+            return (2*m.quality+good)/(2+good+bad)
+        return sorted(eligible,key=lambda m:(-score(m),m.id))
+
+    def checkpoint(self,id,actor,fence,summary,artifacts=()):
+        if not summary.strip() or len(summary)>4000 or len(artifacts)>20 or any(len(x)>300 for x in artifacts):
+            raise ValueError("checkpoint must be compact")
+        body={"summary":summary,"artifacts":list(artifacts)}
+        with self.tx() as c:
+            self.lease(c,id,actor,fence)
+            c.execute("INSERT INTO checkpoints VALUES(?,?,?,?,?) ON CONFLICT(task,fence) DO UPDATE SET at=excluded.at,body=excluded.body",(id,fence,actor,time.time(),json.dumps(body,ensure_ascii=False)))
+            self.event(c,"checkpoint",id,actor,{"fence":fence})
+        return body
+
+    def last_checkpoint(self,id):
+        with self.tx() as c:
+            r=c.execute("SELECT * FROM checkpoints WHERE task=? ORDER BY fence DESC LIMIT 1",(id,)).fetchone()
+            return None if r is None else {**dict(r),"body":json.loads(r["body"])}
+
+    def recover_expired(self):
+        result=[]
+        with self.tx() as c:
+            for row in c.execute("SELECT * FROM tasks WHERE status='running' AND expires<?",(time.time(),)).fetchall():
+                task=TaskContract.model_validate_json(row["contract"])
+                # A lost worker is infrastructure failure, not a quality failure.
+                c.execute("UPDATE tasks SET status='queued',holder=NULL,expires=NULL,attempts=MAX(0,attempts-1) WHERE id=?",(row["id"],))
+                self.event(c,"lease_expired",row["id"],row["holder"],{"fence":row["fence"]})
+                result.append(row["id"])
+        return result
+
+    def paused(self):
+        with self.tx() as c:
+            r=c.execute("SELECT value FROM controls WHERE key='paused'").fetchone()
+            return bool(r and r[0]=="1")
+
+    def set_paused(self,paused):
+        with self.tx() as c:
+            c.execute("INSERT OR REPLACE INTO controls VALUES('paused',?)",("1" if paused else "0",))
+            self.event(c,"dispatch_paused" if paused else "dispatch_resumed",actor="owner")
+
+    def mark_integrated(self,id,sha):
+        with self.tx() as c:
+            r=c.execute("SELECT status,candidate FROM tasks WHERE id=?",(id,)).fetchone()
+            if not r or r["status"]!="accepted" or r["candidate"]!=sha: raise StateConflict("not independently accepted")
+            prev=c.execute("SELECT sha FROM integrations WHERE task=?",(id,)).fetchone()
+            if prev:
+                if prev[0]!=sha: raise StateConflict("integration changed")
+                return
+            c.execute("INSERT INTO integrations VALUES(?,?,?)",(id,sha,time.time()))
+            self.event(c,"integrated",id,"owner",{"sha":sha})
+
+    def dispatchable(self,head):
+        with self.tx() as c:
+            accepted={r[0] for r in c.execute("SELECT task FROM integrations")}
+            result=[]
+            for r in c.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY rowid"):
+                t=TaskContract.model_validate_json(r["contract"])
+                if t.base_sha==head and set(t.dependencies)<=accepted and r["attempts"]<t.max_attempts:
+                    result.append(t.id)
+            return result
+
+    def record_outcome(self,model,kind,seconds):
+        if kind not in {"candidate","quota","network","timeout","quality"}: raise ValueError("unknown outcome")
+        with self.tx() as c:
+            c.execute("INSERT INTO model_outcomes(model,kind,seconds,at) VALUES(?,?,?,?)",(model,kind,max(0,seconds),time.time()))
+
+    def outcomes(self):
+        with self.tx() as c:
+            return [dict(r) for r in c.execute("SELECT model,kind,COUNT(*) AS count,AVG(seconds) AS mean_seconds FROM model_outcomes GROUP BY model,kind")]

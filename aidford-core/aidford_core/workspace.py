@@ -4,7 +4,7 @@ from pathlib import Path
 from .contracts import TaskContract, Acceptance, SessionContract, relative, compile_context
 from .memory import Memory
 from .state import State, StateConflict
-from .gates import git, safe_path, in_scope, validate_base, verify, promote, GateError, hash_bytes
+from .gates import git, safe_path, in_scope, validate_base, verify, promote, GateError, hash_bytes, protected
 
 def allowed_source(path):
     p=relative(path)
@@ -77,12 +77,16 @@ class Workspace:
         validate_base(self.repo,c)
         fence=self.state.claim(id,session.id,ttl)
         work=self.worktree(id,fence); work.parent.mkdir(parents=True,exist_ok=True)
-        git(self.repo,"worktree","add","--detach",str(work),c.base_sha)
-        return {"fence":fence,"contract":c.model_dump(),"worktree":str(work)}
+        try:
+            git(self.repo,"worktree","add","--detach",str(work),c.base_sha)
+        except Exception:
+            self.state.fail(id,session.id,fence,"network","worktree creation failed")
+            raise
+        return {"fence":fence,"contract":c.model_dump(),"worktree":str(work),"checkpoint":self.state.last_checkpoint(id)}
     def write_source(self,id,actor,fence,path,text,expected):
         self.check_lease(id,actor,fence); c=self.task(id)
         p=allowed_source(path)
-        if not in_scope(p,c.scope) or any(a.path==p for a in c.acceptance) or p.startswith(("tests/","test/")) or Path(p).name in {"AGENTS.md","pyproject.toml","package.json","requirements.txt","bun.lock","Cargo.toml"}:
+        if not in_scope(p,c.scope) or any(a.path==p for a in c.acceptance) or protected(p):
             raise PermissionError("outside mutable source scope")
         file=safe_path(self.worktree(id,fence),p)
         old=hash_bytes(file.read_bytes()) if file.exists() else None
@@ -122,4 +126,9 @@ class Workspace:
     def integrate(self,id):
         row=self.state.get(id)
         if row["status"]!="accepted": raise StateConflict("independent review required")
-        return promote(self.repo,self.task(id),row["candidate"])
+        sha=row["candidate"]
+        head=git(self.repo,"rev-parse","HEAD")
+        if head!=sha:
+            sha=promote(self.repo,self.task(id),sha)
+        self.state.mark_integrated(id,sha)
+        return sha

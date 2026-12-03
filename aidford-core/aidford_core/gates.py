@@ -1,5 +1,5 @@
 from __future__ import annotations
-import hashlib, subprocess, tempfile, sys, os
+import hashlib, subprocess, tempfile, sys, os, xml.etree.ElementTree as ET
 from pathlib import Path
 from .contracts import TaskContract, relative
 
@@ -14,11 +14,17 @@ def hash_bytes(data): return hashlib.sha256(data).hexdigest()
 def in_scope(path, scope):
     return any(path==p or path.startswith(p+"/") for p in scope)
 
+def protected(path):
+    parts=path.casefold().split("/")
+    name=parts[-1]
+    return any(x in {"tests","test","__tests__"} for x in parts[:-1]) or name.startswith("test_") or name.endswith(("_test.py",".test.ts",".test.js",".spec.ts",".spec.js")) or name in {
+        "conftest.py","pytest.ini","setup.cfg","tox.ini","pyproject.toml","requirements.txt","package.json","bun.lock","package-lock.json","cargo.toml","agents.md"}
+
 def validate_base(repo, contract):
     if git(repo,"rev-parse",contract.base_sha+"^{commit}")!=contract.base_sha:
         raise GateError("base mismatch")
     for a in contract.acceptance:
-        if in_scope(a.path,contract.scope): raise GateError("acceptance overlaps writable scope")
+        if in_scope(a.path.casefold(),tuple(s.casefold() for s in contract.scope)): raise GateError("acceptance overlaps writable scope")
         if hash_bytes(git(repo,"show",contract.base_sha+":"+a.path,binary=True))!=a.sha256:
             raise GateError("acceptance hash mismatch")
 
@@ -43,7 +49,7 @@ def v0(repo, contract, head):
     if not paths: raise GateError("empty candidate")
     for path in paths:
         relative(path)
-        if path.startswith(("tests/","test/")) or Path(path).name.startswith("test_") or ".test." in Path(path).name: raise GateError("protected test file")
+        if protected(path): raise GateError("protected test or build-policy file")
         if not in_scope(path,contract.scope): raise GateError("outside scope: "+path)
         if path.rsplit("/",1)[-1] in {"pyproject.toml","requirements.txt","package.json","bun.lock","Cargo.toml","AGENTS.md"}:
             raise GateError("protected dependency or policy file")
@@ -55,29 +61,55 @@ def v0(repo, contract, head):
     return paths
 
 def pytest_run(repo, paths, timeout):
-    # Runs trusted local project tests. A worktree is isolation of changes, NOT a process sandbox.
+    # Tests run as the local user, not in a process sandbox.
     env=dict(os.environ,PYTHONDONTWRITEBYTECODE="1",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
-    p=subprocess.run([sys.executable,"-m","pytest","-q","-p","no:cacheprovider",*paths],cwd=repo,env=env,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout)
-    return p.returncode,(p.stdout+p.stderr).decode(errors="replace")[-8000:]
+    with tempfile.TemporaryDirectory(prefix="aidford-junit-") as td:
+        report=Path(td)/"report.xml"
+        p=subprocess.run([sys.executable,"-m","pytest","-q","-p","no:cacheprovider","--junitxml="+str(report),*paths],cwd=repo,env=env,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout)
+        cases={}
+        if report.is_file():
+            try:
+                for case in ET.parse(report).getroot().iter("testcase"):
+                    id=(case.get("classname",""),case.get("name",""))
+                    state="pass"
+                    for kind in ("failure","error","skipped"):
+                        if case.find(kind) is not None:state=kind;break
+                    if id in cases and cases[id]!=state:raise GateError("inconsistent test results")
+                    cases[id]=state
+            except ET.ParseError as e:raise GateError("invalid test report") from e
+        return p.returncode,(p.stdout+p.stderr).decode(errors="replace")[-8000:],cases
 
 def verify(repo, contract, head, regression=(), require_red=True):
     paths=v0(repo,contract,head)
     git(repo,"diff","--check",contract.base_sha,head)
     tests=[a.path for a in contract.acceptance]
-    log={}
+    log={};red_cases={}
     with tempfile.TemporaryDirectory(prefix="aidford-gates-") as td:
         for name,sha in (("red",contract.base_sha),("green",head)):
-            if name=="red" and not require_red: continue
+            if name=="red" and not require_red:continue
             work=Path(td)/name
             git(repo,"worktree","add","--detach",str(work),sha)
             try:
-                code,out=pytest_run(work,tests+list(regression) if name=="green" else tests,contract.timeout_seconds)
-                log[name]={"exit":code,"output":out}
-                if name=="red" and code!=1: raise GateError("RED must be an actual failed test (exit 1)")
-                if name=="green" and code!=0: raise GateError("GREEN/regression failed: "+out[-1800:])
+                code,out,cases=pytest_run(work,tests,contract.timeout_seconds)
+                log[name]={"exit":code,"output":out,"cases":len(cases),"passed":sum(v=="pass" for v in cases.values()),"failed":sum(v=="failure" for v in cases.values()),"skipped":sum(v=="skipped" for v in cases.values())}
+                if name=="red":
+                    if code!=1 or not any(v=="failure" for v in cases.values()):raise GateError("RED must include an actual failed test")
+                    red_cases=cases
+                else:
+                    if code!=0 or not cases or any(v!="pass" for v in cases.values()):raise GateError("GREEN must run and pass every acceptance case: "+out[-1800:])
+                    if red_cases and not set(red_cases)<=set(cases):raise GateError("acceptance cases disappeared")
+                    # Run the regression suite only if it includes other tracked tests.
+                    additional=[]
+                    for entry in regression:
+                        tracked=git(work,"ls-files","-z","--",entry,binary=True).split(b"\0")
+                        if any(x and x.decode() not in tests and (Path(x.decode()).name.startswith("test_") or x.decode().endswith("_test.py")) for x in tracked):additional.append(entry)
+                    if additional:
+                        rc,output,all_cases=pytest_run(work,additional,contract.timeout_seconds)
+                        log["regression"]={"exit":rc,"output":output,"cases":len(all_cases)}
+                        if rc or not all_cases:raise GateError("regression failed: "+output[-1800:])
                 if git(work,"rev-parse","HEAD")!=sha or git(work,"status","--porcelain","--untracked-files=no"):
                     raise GateError("tests modified tracked files")
-            finally: git(repo,"worktree","remove","--force",str(work))
+            finally:git(repo,"worktree","remove","--force",str(work))
     return {"V0":True,"V1":True,"V2":True,"candidate":head,"changed":paths,"tests":log}
 
 def promote(repo, contract, head):

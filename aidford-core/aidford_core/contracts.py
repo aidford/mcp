@@ -13,6 +13,9 @@ def relative(value: str) -> str:
     p = PurePosixPath(value)
     if not value or value.startswith("-") or chr(0) in value or not p.parts or any(x.endswith((".", " ")) for x in p.parts) or "\\" in value or ":" in value or p.is_absolute() or ".." in p.parts or any(x.startswith(".") for x in p.parts):
         raise ValueError("unsafe relative path")
+    reserved={"CON","PRN","AUX","NUL",*(f"COM{i}" for i in range(1,10)),*(f"LPT{i}" for i in range(1,10))}
+    if any(any(ord(c)<32 or c in '<>"|?*' for c in part) or part.split(".")[0].upper() in reserved for part in p.parts):
+        raise ValueError("unsafe Windows path")
     return str(p)
 
 class Acceptance(Frozen):

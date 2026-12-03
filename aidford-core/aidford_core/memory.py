@@ -20,6 +20,8 @@ class Memory:
             c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5(path UNINDEXED, body, tokenize='unicode61')")
             c.execute("CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, path TEXT, actor TEXT, at TEXT, revision TEXT)")
             c.execute("CREATE TABLE IF NOT EXISTS card_claims(path TEXT PRIMARY KEY, actor TEXT NOT NULL, expires REAL NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS note_versions(path TEXT PRIMARY KEY, revision TEXT NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS note_links(path TEXT NOT NULL,target TEXT NOT NULL,PRIMARY KEY(path,target))")
     @contextmanager
     def connect(self):
         c=sqlite3.connect(self.db,timeout=20)
@@ -58,7 +60,7 @@ class Memory:
         if not own: raise PermissionError("only own project may write")
         if re.search(r"(?i)(-----BEGIN .*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}|\bsk-[A-Za-z0-9_-]{20,}|(?:password|api[_-]?key|secret)\s*[:=]\s*\S+)",text): raise ValueError("sensitive content")
         if mode not in {"create","append","replace"}: raise ValueError("mode")
-        if mode=="replace" and p.name in {"Решения.md","HANDOFF.md"}: raise PermissionError("append-only journal")
+        if mode=="replace" and p.name.casefold() in {"решения.md","handoff.md"}: raise PermissionError("append-only journal")
         with self.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             old=p.read_text(encoding="utf-8-sig") if p.exists() else None
@@ -74,28 +76,72 @@ class Memory:
                 os.replace(tmp.name,p)
             finally:
                 if os.path.exists(tmp.name): os.unlink(tmp.name)
-            c.execute("DELETE FROM notes WHERE path=?",(name,))
-            c.execute("INSERT INTO notes VALUES(?,?)",(name,out))
+            self._index(c,name,out)
             c.execute("INSERT INTO changes(path,actor,at,revision) VALUES(?,?,?,?)",(name,actor,now(),version(out)))
         return self.read(name)
+    def _index(self,c,name,text):
+        c.execute("DELETE FROM notes WHERE path=?",(name,))
+        c.execute("INSERT INTO notes VALUES(?,?)",(name,text))
+        c.execute("INSERT OR REPLACE INTO note_versions VALUES(?,?)",(name,version(text)))
+        c.execute("DELETE FROM note_links WHERE path=?",(name,))
+        for target in dict.fromkeys(re.findall(r"\[\[([^\]|]+)",text)):
+            c.execute("INSERT INTO note_links VALUES(?,?)",(name,target))
+
+    def sync(self):
+        # Canonical files can be edited outside MCP. Index changes without replacing files.
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            prior=dict(c.execute("SELECT path,revision FROM note_versions"))
+            seen=set()
+            for p in self.root.rglob("*.md"):
+                n=p.relative_to(self.root).as_posix()
+                try:
+                    note=self.read(n)
+                    seen.add(n)
+                    if prior.get(n)==note["version"]: continue
+                    self._index(c,n,note["text"])
+                    c.execute("INSERT INTO changes(path,actor,at,revision) VALUES(?,?,?,?)",(n,"external",now(),note["version"]))
+                except (ValueError,PermissionError,OSError,UnicodeError): continue
+            for n in prior.keys()-seen:
+                # A temporarily unreadable file is not evidence of deletion.
+                try:
+                    if self.path(n).exists(): continue
+                except (ValueError,PermissionError): pass
+                c.execute("DELETE FROM notes WHERE path=?",(n,))
+                c.execute("DELETE FROM note_versions WHERE path=?",(n,))
+                c.execute("DELETE FROM note_links WHERE path=?",(n,))
+                c.execute("INSERT INTO changes(path,actor,at,revision) VALUES(?,?,?,?)",(n,"external",now(),"deleted"))
+
     def rebuild(self):
         with self.connect() as c:
             c.execute("DELETE FROM notes")
-            for p in self.root.rglob("*.md"):
-                n=p.relative_to(self.root).as_posix()
-                try: c.execute("INSERT INTO notes VALUES(?,?)",(n,self.read(n)["text"]))
-                except (ValueError,PermissionError,OSError,UnicodeError): continue
+            c.execute("DELETE FROM note_links")
+            c.execute("DELETE FROM note_versions")
+        self.sync()
+
+    def list(self,project):
+        self.sync()
+        with self.connect() as c:
+            return [{"path":p,"version":v} for p,v in c.execute("SELECT path,revision FROM note_versions ORDER BY path") if p.startswith(f"Проекты/{project}/")]
+
+    def graph(self,project):
+        self.sync()
+        with self.connect() as c:
+            return [{"source":p,"target":t} for p,t in c.execute("SELECT path,target FROM note_links ORDER BY path,target") if p.startswith(f"Проекты/{project}/")]
+
     def search(self, query, limit=10):
-        self.rebuild()
+        self.sync()
         terms=re.findall(r"\w+",query,flags=re.UNICODE)
         if not terms:return []
         q=" AND ".join('"'+t+'"' for t in terms[:12])
         with self.connect() as c:
             return [{"path":p,"excerpt":s} for p,s in c.execute("SELECT path,snippet(notes,1,'[',']','...',18) FROM notes WHERE notes MATCH ? ORDER BY rank LIMIT ?",(q,min(50,max(1,limit))))]
     def changes(self,since=0):
+        self.sync()
         with self.connect() as c:
             return [dict(zip(("seq","path","actor","at","revision"),r)) for r in c.execute("SELECT seq,path,actor,at,revision FROM changes WHERE seq>? ORDER BY seq LIMIT 100",(since,))]
     def brief(self, project):
+        self.sync()
         result={}
         for name in (project+".md","Состояние.md","HANDOFF.md"):
             try: result[name]=self.read(f"Проекты/{project}/{name}")["text"][-4000:]
@@ -113,7 +159,7 @@ class Memory:
             note=self.read(n)
             header,body=frontmatter(note["text"])
             rows.append({"path":n,"title":p.stem,"properties":header,"version":note["version"]})
-        return sorted(rows,key=lambda x:(str(x["properties"].get("status","")),int(x["properties"].get("pos",0))))
+        return sorted(rows,key=lambda x:(str(x["properties"].get("status","")),int(x["properties"].get("pos") or 0)))
 
     def task_add(self, project, title, text, actor, column="Очередь", tags=()):
         if not title.strip() or any(x in title for x in '/\\:*?"<>|#^[]') or title in {".",".."}:
@@ -132,6 +178,24 @@ class Memory:
         else: props.pop("done",None)
         if column=="Архив": props["closed"]=now()[:10]
         else: props.pop("closed",None)
+        return self.write(name,serialize(props,body),"replace",actor,project,expected)
+
+    def task_set(self,name,key,value,actor,project,expected):
+        if key not in {"due","pos","tags"}: raise PermissionError("unsupported card property")
+        if not name.startswith(f"Проекты/{project}/Задачи/"): raise PermissionError("outside cards")
+        note=self.read(name)
+        if expected!=note["version"]: raise Conflict("stale card")
+        props,body=frontmatter(note["text"])
+        if value is None: props.pop(key,None)
+        elif key=="pos":
+            if not isinstance(value,int) or isinstance(value,bool): raise ValueError("pos must be integer")
+            props[key]=value
+        elif key=="tags":
+            if not isinstance(value,list) or not all(isinstance(v,str) for v in value): raise ValueError("tags must be strings")
+            props[key]=value
+        else:
+            from datetime import date
+            props[key]=date.fromisoformat(value).isoformat()
         return self.write(name,serialize(props,body),"replace",actor,project,expected)
 
     def claim(self,name,actor,project,ttl=300):
