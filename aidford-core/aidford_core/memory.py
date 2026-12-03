@@ -53,11 +53,12 @@ class Memory:
                     start=i; level=len(m[1])
             else: body="\n".join(lines[start:]) if start is not None else ""
         return {"path":name,"text":body,"version":version(t)}
+    def _authorize_write(self,name,actor,project):
+        if not actor or not project or "/" in project or "\\" in project: raise PermissionError("identity")
+        if not name.startswith("Проекты/"+project+"/"): raise PermissionError("only own project may write")
     def write(self,name,text,mode,actor,project,expected=None):
         p=self.path(name)
-        if not actor or not project or "/" in project or "\\" in project: raise PermissionError("identity")
-        own=name.startswith("Проекты/"+project+"/")
-        if not own: raise PermissionError("only own project may write")
+        self._authorize_write(name,actor,project)
         if re.search(r"(?i)(-----BEGIN .*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}|\bsk-[A-Za-z0-9_-]{20,}|(?:password|api[_-]?key|secret)\s*[:=]\s*\S+)",text): raise ValueError("sensitive content")
         if mode not in {"create","append","replace"}: raise ValueError("mode")
         if mode=="replace" and p.name.casefold() in {"решения.md","handoff.md"}: raise PermissionError("append-only journal")
@@ -87,13 +88,16 @@ class Memory:
         for target in dict.fromkeys(re.findall(r"\[\[([^\]|]+)",text)):
             c.execute("INSERT INTO note_links VALUES(?,?)",(name,target))
 
+    def _iter_notes(self):
+        return self.root.rglob("*.md")
+
     def sync(self):
         # Canonical files can be edited outside MCP. Index changes without replacing files.
         with self.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             prior=dict(c.execute("SELECT path,revision FROM note_versions"))
             seen=set()
-            for p in self.root.rglob("*.md"):
+            for p in self._iter_notes():
                 n=p.relative_to(self.root).as_posix()
                 try:
                     note=self.read(n)
