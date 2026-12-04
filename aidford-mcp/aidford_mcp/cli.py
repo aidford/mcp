@@ -342,6 +342,7 @@ def args_parser():
     serve.add_argument("--provider",default="local-mcp")
     serve.add_argument("--transport",choices=["stdio","streamable-http"],default="stdio")
     serve.add_argument("--port",type=int,default=8000)
+    serve.add_argument("--stateless-http",action="store_true",help="Sessionless HTTP for modern private tunnels; no automatic write replay")
     serve.add_argument("--registry",help="Local JSON file mapping additional projects to repo/data")
     serve.add_argument("--trusted-runtime",action="store_true",help="Owner-authorized local shell; not a sandbox")
     serve.add_argument("--runtime-mode",choices=["host","local"],default="host",help="Independent runtime host (default); local children may end with transport")
@@ -379,7 +380,7 @@ def main(argv=None):
             mcp.run(transport="stdio")
         else:
             from .transport import serve_local_http
-            serve_local_http(mcp,a.port)
+            serve_local_http(mcp,a.port,a.stateless_http)
         return
     if a.command=="init":
         w.init_notes()

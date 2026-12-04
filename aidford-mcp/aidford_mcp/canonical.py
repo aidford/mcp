@@ -214,7 +214,12 @@ def from_gateway(gateway,registry):
 def validate_worker_binding(binding,repo):
     """Recheck trusted host policy and the live lease; never read a local card replica."""
     from types import SimpleNamespace
-    path=Path(os.environ.get("LOCALAPPDATA",""))/"Aidford"/"mcp-0.3.0"/"canonical-memory-authority.json"
+    # Use exactly the owner-configured authority on every platform.
+    explicit=os.environ.get("AIDFORD_MEMORY_AUTHORITY")
+    if explicit:path=Path(explicit)
+    elif os.name=="nt" and os.environ.get("LOCALAPPDATA"):
+        path=Path(os.environ["LOCALAPPDATA"])/"Aidford"/"mcp-0.3.0"/"canonical-memory-authority.json"
+    else:raise PermissionError("canonical worker authority not configured")
     policy=json.loads(path.read_text(encoding="utf8"))
     ws={k:SimpleNamespace(repo=v["repo"]) for k,v in policy["projects"].items()}
     a=Authority(path,ws)

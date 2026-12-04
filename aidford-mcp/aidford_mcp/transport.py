@@ -17,8 +17,14 @@ class LocalBearer:
                 return
         await self.app(scope,receive,send)
 
-def serve_local_http(mcp,port):
+def local_http_app(mcp,credential,stateless=False):
+    # Server-side job state belongs to the independent runtime; HTTP session
+    # state must not be needed to discover tools or inspect durable job IDs.
+    app=mcp.streamable_http_app(stateless_http=stateless,json_response=stateless)
+    return LocalBearer(app,credential)
+
+def serve_local_http(mcp,port,stateless=False):
     if not 1024<=port<=65535:raise ValueError("Choose an unprivileged local port.")
     import uvicorn
-    app=LocalBearer(mcp.streamable_http_app(),os.environ.get("AIDFORD_MCP_HTTP_TOKEN",""))
+    app=local_http_app(mcp,os.environ.get("AIDFORD_MCP_HTTP_TOKEN",""),stateless)
     uvicorn.run(app,host="127.0.0.1",port=port,proxy_headers=False,access_log=False)
