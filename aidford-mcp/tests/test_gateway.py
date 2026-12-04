@@ -140,10 +140,11 @@ def test_runtime_worker_command_has_no_console(tmp_path):
     runtime = Runtime(make(tmp_path, "Demo"))
     runtime.start(
         "windows-no-console",
-        ["import ctypes; print('console:', bool(ctypes.windll.kernel32.GetConsoleWindow()))"],
+        ["import ctypes, sys; from pathlib import Path; print('executable:', Path(sys.executable).name); print('console:', bool(ctypes.windll.kernel32.GetConsoleWindow()))"],
         "python",
         15,
     )
     status = wait(runtime, "windows-no-console")
     assert status["state"] == "succeeded", status
     assert "console: False" in status["output"]
+    assert "executable: pythonw.exe" in status["output"]

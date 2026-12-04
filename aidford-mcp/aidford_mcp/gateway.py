@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 from aidford_core.workspace import Workspace
-from aidford_core.gates import background_process_options, git
+from aidford_core.gates import background_process_options, background_python, git
 
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "unknown"}
 ID = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
@@ -78,7 +78,7 @@ class Runtime:
     def launch(self,id):
         try:
             kw={"creationflags":subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=="nt" else {"start_new_session":True}
-            return subprocess.Popen([sys.executable,"-m","aidford_mcp.gateway","worker",str(self.root),id],
+            return subprocess.Popen([background_python(),"-m","aidford_mcp.gateway","worker",str(self.root),id],
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,**kw)
         except OSError as e:
             with self.connect() as c:
@@ -134,7 +134,7 @@ class Runtime:
         return [{k:v for k,v in self.status(id,limit=1).items() if k not in {"output","next_offset","more"}} for id in ids]
 
 def shell_args(shell,command):
-    if shell=="python": return [sys.executable,"-c",command]
+    if shell=="python": return [background_python(),"-c",command]
     if shell=="bash": return ["bash","-c",command]
     if shell=="powershell": return ["powershell","-NoProfile","-NonInteractive","-Command",command]
     if shell=="cmd": return ["cmd.exe","/d","/c",command]

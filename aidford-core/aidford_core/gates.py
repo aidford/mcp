@@ -9,6 +9,13 @@ def background_process_options():
     """Keep Windows console subprocesses off the desktop without changing their I/O."""
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
+def background_python():
+    if os.name == "nt":
+        windowless = Path(sys.executable).with_name("pythonw.exe")
+        if windowless.is_file():
+            return str(windowless)
+    return sys.executable
+
 def git(repo, *args, binary=False, timeout=45):
     p=subprocess.run(["git","-C",str(repo),*args],capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,**background_process_options())
     if p.returncode: raise GateError(p.stderr.decode(errors="replace")[-2000:])
@@ -69,7 +76,7 @@ def pytest_run(repo, paths, timeout):
     env=dict(os.environ,PYTHONDONTWRITEBYTECODE="1",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     with tempfile.TemporaryDirectory(prefix="aidford-junit-") as td:
         report=Path(td)/"report.xml"
-        p=subprocess.run([sys.executable,"-m","pytest","-q","-p","no:cacheprovider","--junitxml="+str(report),*paths],cwd=repo,env=env,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,**background_process_options())
+        p=subprocess.run([background_python(),"-m","pytest","-q","-p","no:cacheprovider","--junitxml="+str(report),*paths],cwd=repo,env=env,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,**background_process_options())
         cases={}
         if report.is_file():
             try:
