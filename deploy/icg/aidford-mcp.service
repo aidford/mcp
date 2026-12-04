@@ -1,0 +1,34 @@
+[Unit]
+Wants=network-online.target aidford-mcp-runtime.service
+After=network-online.target aidford-core.service aidford-mcp-runtime.service
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/aidford/mcp/authority.json
+ConditionPathExists=/etc/aidford/mcp/projects.json
+ConditionPathExists=/etc/aidford/mcp/http.credential
+ConditionPathIsDirectory=/var/lib/aidford-mcp/repos/mcp/.git
+
+[Service]
+Type=exec
+User=aidford-mcp
+Group=aidford-mcp
+WorkingDirectory=/var/lib/aidford-mcp
+Environment=HOME=/var/lib/aidford-mcp
+Environment=AIDFORD_REQUIRE_CANONICAL_MEMORY=1
+Environment=AIDFORD_MEMORY_AUTHORITY=/etc/aidford/mcp/authority.json
+Environment=PYTHONPATH=/opt/aidford-mcp-current/mcp/aidford-mcp:/opt/aidford-mcp-current/core:/opt/aidford-mcp-current/lib
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=always
+RestartSec=3s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/aidford-mcp
+UMask=0077
+LoadCredential=mcp-http:/etc/aidford/mcp/http.credential
+Environment=AIDFORD_MCP_HTTP_TOKEN_FILE=%d/mcp-http
+ExecStart=/usr/bin/python3 -m aidford_mcp.cli --repo /var/lib/aidford-mcp/repos/mcp --project aidford-mcp --data /var/lib/aidford-mcp/workspaces/mcp serve --registry /etc/aidford/mcp/projects.json --trusted-runtime --session icg-mcp --transport streamable-http --stateless-http --port 18591
+
+[Install]
+WantedBy=multi-user.target

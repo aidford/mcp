@@ -1,0 +1,26 @@
+[Unit]
+Wants=network-online.target aidford-mcp.service
+After=network-online.target aidford-mcp.service
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/aidford/mcp/tunnel.yaml
+ConditionPathExists=/etc/aidford/mcp/tunnel.credential
+
+[Service]
+Type=exec
+User=aidford-mcp
+Group=aidford-mcp
+WorkingDirectory=/var/lib/aidford-mcp
+Environment=HOME=/var/lib/aidford-mcp
+LoadCredential=tunnel-key:/etc/aidford/mcp/tunnel.credential
+ExecStart=/opt/aidford-mcp-current/bin/tunnel-client run --config /etc/aidford/mcp/tunnel.yaml --control-plane.api-key file:%d/tunnel-key
+Restart=always
+RestartSec=5s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/aidford-mcp
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

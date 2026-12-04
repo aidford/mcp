@@ -26,5 +26,11 @@ def local_http_app(mcp,credential,stateless=False):
 def serve_local_http(mcp,port,stateless=False):
     if not 1024<=port<=65535:raise ValueError("Choose an unprivileged local port.")
     import uvicorn
-    app=local_http_app(mcp,os.environ.get("AIDFORD_MCP_HTTP_TOKEN",""),stateless)
+    token_file=os.environ.get("AIDFORD_MCP_HTTP_TOKEN_FILE")
+    credential=os.environ.get("AIDFORD_MCP_HTTP_TOKEN","")
+    if token_file:
+        if credential:raise ValueError("configure only one MCP HTTP credential source")
+        from pathlib import Path
+        credential=Path(token_file).read_text(encoding="ascii").rstrip("\r\n")
+    app=local_http_app(mcp,credential,stateless)
     uvicorn.run(app,host="127.0.0.1",port=port,proxy_headers=False,access_log=False)
