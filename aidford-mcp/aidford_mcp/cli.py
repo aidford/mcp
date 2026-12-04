@@ -180,6 +180,8 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         return ProjectIndex(w).impact(path)
     from .gateway import Gateway
     gateway=Gateway(w,session,registry,trusted_runtime,external_runtime)
+    from .browser import register as register_browser
+    register_browser(mcp,gateway)
     @mcp.tool()
     def aidford_projects()->dict:
         """Discover owner-configured projects and capabilities. No model inference is invoked."""
