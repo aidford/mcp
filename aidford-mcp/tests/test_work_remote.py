@@ -21,7 +21,7 @@ def test_remote_authority_uses_scoped_work(tmp_path):
     tokens={k:str(i)*48 for i,k in enumerate(("memory","reader","bot"),1)}
     rows=[]
     for k,v in tokens.items():
-        row=dict(subject=owner.subject,digest=hashlib.sha256(v.encode()).hexdigest(),spaces=[p["space"]],capabilities=["read","write"])
+        row=dict(subject=owner.subject,digest=hashlib.sha256(v.encode()).hexdigest(),spaces=[p["space"]],capabilities=["read"] if k=="reader" else ["read","write"])
         if k!="memory":row.update(work_role="human" if k=="reader" else "bot",work_actor="reader" if k=="reader" else "chat-fixture",work_projects=[p["path"]])
         rows.append(row)
     f.write_text(json.dumps(rows))
@@ -42,15 +42,48 @@ def test_remote_authority_uses_scoped_work(tmp_path):
         policy.write_text(json.dumps(cfg,ensure_ascii=False),encoding="utf8")
         a=Authority(policy,{"demo":SimpleNamespace(repo=repo)})
         assert a.tasks("demo")[0]["version"]==c["version"]
+        who="chat-fixture"
         with pytest.raises(PermissionError,match="no approved Work identity"):
             a.command("demo",c["path"],c["version"],"claim",{"ttl":120},"unknown","foreign")
-        c=a.command("demo",c["path"],c["version"],"claim",{"ttl":120},"chat-fixture","claim")
-        c=a.command("demo",c["path"],c["version"],"plan",{"criteria":["test"]},"chat-fixture","plan")
+        # Separate interpreter for MCP transport; never mix service dependencies.
+        import os,sys,subprocess
+        from aidford_core.gates import git
+        from aidford_core.workspace import Workspace
+        git(repo,"init");git(repo,"config","user.name","Fixture");git(repo,"config","user.email","fixture@example.invalid")
+        (repo/"app.py").write_text("answer=42\n")
+        git(repo,"add",".");git(repo,"commit","-m","fixture")
+        w=Workspace(repo,"demo",tmp_path/"workspace");w.init_notes()
+        env=dict(os.environ,AIDFORD_MEMORY_AUTHORITY=str(policy))
+        args=["-m","aidford_mcp.cli","--repo",str(repo),"--project","demo","--data",str(w.data),"serve","--trusted-runtime","--runtime-mode","local"]
+        q=dict(project="demo",path=c["path"],operation="command",version=c["version"],action="claim",data={"ttl":120},command_id="claim")
+        driver=tmp_path/"protocol.py"
+        driver.write_text("""import asyncio,os,sys,json
+from mcp import Client,StdioServerParameters
+args,q=json.loads(sys.argv[1])
+async def protocol():
+    async with Client(StdioServerParameters(command=sys.executable,args=args+["--session","chat-fixture"],env=dict(os.environ)),read_timeout_seconds=20) as client:
+        names={x.name for x in (await client.list_tools()).tools}
+        assert {"aidford_card","aidford_run_task","aidford_report_task"}<=names
+        spoof=await client.call_tool("aidford_card",dict(q,chat_id="other"))
+        assert spoof.is_error
+        result=await client.call_tool("aidford_card",q)
+        assert not result.is_error,result
+    async with Client(StdioServerParameters(command=sys.executable,args=args+["--session","unapproved"],env=dict(os.environ)),read_timeout_seconds=20) as client:
+        spoof=await client.call_tool("aidford_card",dict(q,chat_id="chat-fixture"))
+        assert spoof.is_error
+asyncio.run(protocol())
+""",encoding="utf8")
+        subprocess.run([os.environ.get("AIDFORD_TEST_MCP_PYTHON",sys.executable),str(driver),json.dumps([args,q])],env=env,check=True,timeout=60)
+        c=a.card("demo",c["path"])
+        assert c["lease"]["actor"]=="chat-fixture"
+        c=a.command("demo",c["path"],c["version"],"plan",{"criteria":["test"]},who,"plan")
         assert t.get(c["space"],c["path"])==c
-        assert a.job_binding("demo",c["path"],c["version"],"chat-fixture")["lease_id"]==c["lease"]["id"]
+        assert a.job_binding("demo",c["path"],c["version"],who)["lease_id"]==c["lease"]["id"]
         # Revoking the profile's binding on Core stops new actions.
         f.write_text(json.dumps(rows[:2]))
         with pytest.raises(PermissionError):
-            a.command("demo",c["path"],c["version"],"checkpoint",{"text":"no"},"chat-fixture","revoked")
+            a.command("demo",c["path"],c["version"],"checkpoint",{"text":"no"},who,"revoked")
+        with pytest.raises(PermissionError):
+            a.job_binding("demo",c["path"],c["version"],who)
     finally:
         server.should_exit=True;thread.join(10);sock.close()

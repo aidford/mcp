@@ -187,8 +187,13 @@ class Authority:
         ref=self.ref(project,path);t=self.tracker(project,actor)
         if action not in {"claim","heartbeat","release","plan","checkpoint","ask","submit","comment","move","block"}:raise PermissionError("executor action")
         return t.command(ref.space_id,ref.path,expected,action,data,"bot",command_id,actor)
+    def executor_card(self,project,path,actor):
+        ref=self.ref(project,path)
+        if not self.remote:return self.card(project,path)
+        t=self.tracker(project,actor)
+        return t.r.work_call("get",ref.space_id,ref.path,expected_role="bot",expected_actor=actor)
     def job_binding(self,project,path,expected,actor):
-        c=self.card(project,path)
+        c=self.executor_card(project,path,actor)
         if c["version"]!=expected:raise Conflict("stale card")
         lease=c.get("lease") or {}
         if c["mode"]!="bot" or c["execution"]!="running" or lease.get("actor")!=actor or lease.get("role")!="bot" or lease.get("expires",0)<=time.time():raise PermissionError("active canonical executor lease required")
@@ -211,5 +216,5 @@ def validate_worker_binding(binding,repo):
     ws={k:SimpleNamespace(repo=v["repo"]) for k,v in policy["projects"].items()}
     a=Authority(path,ws)
     if a.digest!=binding["policy_digest"] or Path(repo).resolve()!=Path(a.check(binding["project"])["repo"]).resolve():raise PermissionError("stale authority or repository")
-    c=a.card(binding["project"],binding["card_path"]);lease=c.get("lease") or {}
+    c=a.executor_card(binding["project"],binding["card_path"],binding["actor"]);lease=c.get("lease") or {}
     if c["id"]!=binding["card_id"] or c["execution"]!="running" or lease.get("actor")!=binding["actor"] or not binding.get("lease_id") or lease.get("id")!=binding["lease_id"] or lease.get("expires",0)<=time.time():raise PermissionError("executor lease revoked or expired")

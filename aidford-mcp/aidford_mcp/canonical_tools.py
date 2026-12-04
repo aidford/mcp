@@ -2,13 +2,20 @@
 import hashlib,json,time
 from pathlib import Path
 
-def actor(g,project,chat_id):
-    if not g.trusted or not chat_id or not isinstance(chat_id,str):raise PermissionError("trusted worker and stable chat id required")
-    if hasattr(g,"register_chat"):return g.register_chat(project,chat_id).id
-    from .gateway import ID,digest
-    if not ID.fullmatch(chat_id):raise ValueError("stable chat id")
-    w=g.workspace(project);s=g.session.model_copy(update={"id":"chat-"+digest([project,chat_id])[:32],"project":project,"provider":"chatgpt"})
-    w.state.register(s);return s.id
+def actor(g,project,chat_id=None):
+    """Caller labels are not credentials. Use the host-bound session identity."""
+    if not g.trusted:raise PermissionError("trusted worker required")
+    g.workspace(project)
+    who=g.session.id
+    if chat_id is not None and chat_id!=who:
+        raise PermissionError("caller cannot select another executor identity")
+    if g.authority is None:raise PermissionError("canonical authority required")
+    if g.authority.remote:
+        if not getattr(g,"explicit_session",False):
+            raise PermissionError("administrator-bound session required")
+        # Profile must be explicitly provisioned, not derived from chat input.
+        g.authority.tracker(project,who)
+    return who
 
 def bound_run(g,project,path,version,chat_id,job_id,commands,shell,timeout,parallel=False):
     a=g.authority
@@ -54,7 +61,7 @@ def register(mcp,g):
         return {"binding":binding,"result":result}
     @mcp.tool()
     def aidford_card(project:str,path:str,operation:str="get",chat_id:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None,command_id:str|None=None)->dict:
-        """Read or transition the exact canonical Projects card. Mutations require a registered chat, current version, command ID and FSM lease."""
+        """Read or transition the exact canonical Projects card. Mutations require a host-bound executor identity, current version, command ID and FSM lease. chat_id is an optional identity assertion, never a grant."""
         a=g.authority
         if operation=="get":return a.card(project,path)
         if operation=="command":
@@ -62,10 +69,10 @@ def register(mcp,g):
             return a.command(project,path,version,action,data or {},actor(g,project,chat_id),command_id)
         raise ValueError("unknown card operation")
     @mcp.tool()
-    def aidford_run_task(project:str,path:str,version:str,chat_id:str,job_id:str,command:str,shell:str="powershell",timeout:int=600,parallel:bool=False)->dict:
+    def aidford_run_task(project:str,path:str,version:str,job_id:str,command:str,shell:str="powershell",timeout:int=600,parallel:bool=False,chat_id:str|None=None)->dict:
         """Execute an owner-authorized job explicitly bound to the canonical card and live executor lease."""
         return bound_run(g,project,path,version,chat_id,job_id,[command],shell,timeout,parallel)
     @mcp.tool()
-    def aidford_report_task(project:str,path:str,version:str,chat_id:str,job_ids:list[str],command_id:str,submit:bool=False)->dict:
+    def aidford_report_task(project:str,path:str,version:str,job_ids:list[str],command_id:str,submit:bool=False,chat_id:str|None=None)->dict:
         """Record observed terminal job results on the same canonical card; submit requires successful exit codes and still needs independent acceptance."""
         return job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit)

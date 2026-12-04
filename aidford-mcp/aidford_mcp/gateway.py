@@ -243,7 +243,7 @@ class Gateway:
             raise ValueError("provide an explicit project and stable chat id")
         workspace = self.workspace(project)
         actor = "chat-" + digest([workspace.project, chat_id])[:32]
-        session = self.session.model_copy(update={"id": actor, "project": workspace.project, "provider": "chatgpt"})
+        session = self.session.model_copy(update={"id": actor, "project": workspace.project})
         workspace.state.register(session)
         return session
 
