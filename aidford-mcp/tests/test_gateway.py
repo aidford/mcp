@@ -49,7 +49,17 @@ def test_gateway_context_and_registry(tmp_path):
     s=SessionContract(id="worker1",provider="chatgpt",project="One",role="worker")
     g=Gateway(a,s,reg)
     assert list(g.workspaces)==["One","Two"]
-    assert g.context("Two")["project"]=="Two"
+    b.memory.task_add("Two","Existing work","Body","owner")
+    left = g.context("Two",chat_id="browser-left")
+    right = g.context("Two",chat_id="browser-right")
+    assert left["project"] == "Two"
+    assert left["session"]["project"] == "Two"
+    assert left["session"]["id"] != right["session"]["id"]
+    assert g.register_chat("Two","browser-left").id == left["session"]["id"]
+    assert a.state.sessions() == []
+    assert {r["session"]["id"] for r in b.state.sessions()} == {left["session"]["id"], right["session"]["id"]}
+    assert g.cards("Two")["total_cards"] == 1
+    assert g.cards("One")["total_cards"] == 0
     assert g.completion("Two")["contracts_complete"] is False
     with pytest.raises(PermissionError):g.runtime("Two")
     with pytest.raises(KeyError):g.workspace("other")
@@ -74,12 +84,13 @@ def test_runtime_serializes_by_default(tmp_path):
     w=make(tmp_path,"Demo");r=Runtime(w)
     r.start("serial01",["import time; time.sleep(60)"],"python",20)
     try:
-        with pytest.raises(RuntimeError):r.start("serial02",["print(2)"],"python",10)
+        assert r.start("serial02",["print(2)"],"python",10)["state"] == "queued"
         r.start("serial03",["print(3)"],"python",10,parallel=True)
         assert wait(r,"serial03")["state"]=="succeeded"
     finally:
         r.cancel("serial01")
         assert wait(r,"serial01")["state"]=="cancelled"
+        assert wait(r,"serial02")["state"]=="succeeded"
 
 
 def test_trusted_mcp_reconnect(tmp_path):

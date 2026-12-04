@@ -185,9 +185,17 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         """Discover owner-configured projects and capabilities. No model inference is invoked."""
         return {"projects":list(gateway.workspaces),"default":gateway.default,"trusted_runtime":gateway.trusted}
     @mcp.tool()
-    def aidford_context(project:str|None=None,query:str="",budget:int=16000)->dict:
+    def aidford_context(project:str|None=None,query:str="",budget:int=16000,chat_id:str|None=None)->dict:
         """Start a browser chat or resume work with bounded project state, relevant memory, tasks, Git and recent jobs."""
-        return gateway.context(project,query,budget)
+        return gateway.context(project,query,budget,chat_id)
+    @mcp.tool()
+    def aidford_session(project:str,chat_id:str)->dict:
+        """Register this chat under its explicit project using a stable per-chat identifier."""
+        return gateway.register_chat(project,chat_id).model_dump()
+    @mcp.tool()
+    def aidford_cards(project:str,offset:int=0,limit:int=100)->dict:
+        """List the actual project board with total and status counts independent of context budget."""
+        return gateway.cards(project,offset,limit)
     @mcp.tool()
     def aidford_read(project:str|None=None,paths:list[str]|None=None,start:int=1,limit:int=200)->dict:
         """Read multiple committed source files with SHA and bounded numbered line ranges."""
@@ -262,9 +270,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         """Inspect integrated contract evidence and cards. Does not mark tasks complete."""
         return gateway.completion(project)
     @mcp.tool()
-    def aidford_checkpoint(run_id:str,summary:str,next_steps:list[str],job_ids:list[str],project:str|None=None,expected_revision:int|None=None)->dict:
+    def aidford_checkpoint(run_id:str,summary:str,next_steps:list[str],job_ids:list[str],project:str|None=None,expected_revision:int|None=None,chat_id:str|None=None)->dict:
         """Persist browser-chat progress independently of conversation history. Use expected_revision=0 for a new run; subsequent writes use the returned revision. Do not store raw sensitive data."""
-        return gateway.checkpoint(run_id,summary,next_steps,job_ids,project,expected_revision)
+        return gateway.checkpoint(run_id,summary,next_steps,job_ids,project,expected_revision,chat_id)
     @mcp.tool()
     def aidford_runs(project:str|None=None)->list:
         """Discover saved browser-chat checkpoints, so a new conversation can resume without knowing the old ID."""
@@ -275,13 +283,15 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         return gateway.resume(run_id,project)
     if gateway.trusted:
         @mcp.tool()
-        def aidford_run(job_id:str,command:str,project:str|None=None,shell:str="bash",timeout:int=600,parallel:bool=False)->dict:
+        def aidford_run(job_id:str,command:str,project:str|None=None,shell:str="bash",timeout:int=600,parallel:bool=False,chat_id:str|None=None)->dict:
             """Run an owner-authorized local command. Job ID is idempotent. Poll aidford_status. Do not pass or request secrets."""
-            return gateway.runtime(project).start(job_id,[command],shell,timeout,parallel)
+            actor = gateway.register_chat(project,chat_id).id if chat_id is not None else None
+            return gateway.runtime(project).start(job_id,[command],shell,timeout,parallel,actor)
         @mcp.tool()
-        def aidford_batch(job_id:str,commands:list[str],project:str|None=None,shell:str="bash",timeout:int=1200,parallel:bool=False)->dict:
+        def aidford_batch(job_id:str,commands:list[str],project:str|None=None,shell:str="bash",timeout:int=1200,parallel:bool=False,chat_id:str|None=None)->dict:
             """Run sequential local steps, stop on failure, preserve logs and evidence, continue if the MCP connection drops."""
-            return gateway.runtime(project).start(job_id,commands,shell,timeout,parallel)
+            actor = gateway.register_chat(project,chat_id).id if chat_id is not None else None
+            return gateway.runtime(project).start(job_id,commands,shell,timeout,parallel,actor)
         @mcp.tool()
         def aidford_status(job_id:str,project:str|None=None,offset:int=0,limit:int=12000)->dict:
             """Get actual job state and bounded log output. Unknown means inspect, never repeat blindly."""
