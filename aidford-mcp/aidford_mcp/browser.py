@@ -50,6 +50,25 @@ class Browser:
             return {"session_id":sid,"visible":visible,"status":"ready","artifact_dir":str(p/"artifacts")}
         except Exception:
             raise RuntimeError("Browser launch failed; inspect local Playwright installation") from None
+    @staticmethod
+    def owner_endpoint():
+        if os.name!="nt":raise RuntimeError("Owner Chrome attach is supported on the Windows host")
+        local=os.environ.get("LOCALAPPDATA")
+        if not local:raise RuntimeError("Windows user profile unavailable")
+        f=Path(local)/"Google"/"Chrome"/"User Data"/"DevToolsActivePort"
+        if not f.is_file():
+            raise RuntimeError("Enable remote debugging at chrome://inspect/#remote-debugging in your existing Chrome, then approve its connection dialog")
+        return f
+    def attach_owner(self):
+        # Chrome itself controls the user's explicit remote debugging consent.
+        self.owner_endpoint()
+        sid=uuid.uuid4().hex
+        p=self.root/sid;p.mkdir(mode=0o700);(p/"artifacts").mkdir()
+        (p/"owner-attach").touch()
+        with lock(p/"lock"),self.connect(p) as (b,ctx):
+            return {"session_id":sid,"status":"ready","owner_profile":True,"tabs":len(ctx.pages)}
+    def owner(self,p):
+        return (p/"owner-attach").is_file()
     def launch(self,p,visible=False):
         from playwright.sync_api import sync_playwright
         profile=p/"profile";profile.mkdir(exist_ok=True)
@@ -82,13 +101,13 @@ class Browser:
     @contextlib.contextmanager
     def connect(self,p):
         from playwright.sync_api import sync_playwright
-        lines=(p/"profile"/"DevToolsActivePort").read_text().splitlines()
+        lines=(self.owner_endpoint() if self.owner(p) else p/"profile"/"DevToolsActivePort").read_text().splitlines()
         port=int(lines[0])
         if not 1024<=port<=65535 or len(lines)<2 or not lines[1].startswith("/devtools/browser/"):
             raise RuntimeError("invalid DevTools endpoint")
         # Use exact browser WebSocket identity; never connect to a reused port.
         with sync_playwright() as pw:
-            b=pw.chromium.connect_over_cdp("ws://127.0.0.1:"+str(port)+lines[1],timeout=3500)
+            b=pw.chromium.connect_over_cdp("ws://127.0.0.1:"+str(port)+lines[1],timeout=60000 if self.owner(p) else 3500)
             yield b,b.contexts[0]
     def artifact(self,p,name):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}",name) or name in (".",".."):
@@ -102,6 +121,7 @@ class Browser:
             try:
                 with self.connect(p) as (b,ctx): return {"session_id":sid,"status":"ready","tabs":len(ctx.pages)}
             except Exception:pass
+            if self.owner(p):raise RuntimeError("Owner Chrome unavailable; approve debugging in Chrome, then reconnect")
             self.launch(p,visible)
             return {"session_id":sid,"status":"ready","resumed":True}
     def batch(self,sid,steps,tab=0):
@@ -162,6 +182,7 @@ class Browser:
             return ctx.pages[tab].screenshot(timeout=8000)
     def close(self,sid):
         p=self.directory(sid)
+        if self.owner(p):return {"status":"detached","owner_browser_untouched":True}
         with lock(p/"lock"),self.connect(p) as (b,ctx):
             b.close()
         return {"status":"closed","profile_retained":True}
@@ -174,6 +195,10 @@ def register(mcp,gateway):
     def browser_create(project:str|None=None,visible:bool=False)->dict:
         """Create a dedicated Chromium profile; visible mode permits manual sign-in on the host. Never uses personal Chrome profile."""
         return call(engine(project).create,visible)
+    @mcp.tool()
+    def browser_attach_owner(project:str|None=None)->dict:
+        """Connect to the owner's existing Chrome only after the owner enables remote debugging and approves Chrome's dialog. Never copies cookies, never restarts Chrome. Use new_tab for unrelated tasks."""
+        return call(engine(project).attach_owner)
     @mcp.tool()
     def browser_resume(session_id:str,project:str|None=None,visible:bool=False)->dict:
         """Reconnect to a retained browser profile using its private session ID."""

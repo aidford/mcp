@@ -31,3 +31,13 @@ def test_real_browser(tmp_path):
             try:b.close(sid)
             except Exception:pass
         srv.shutdown();srv.server_close()
+
+def test_owner_never_launches_or_closes_chrome(tmp_path, monkeypatch):
+    b=Browser(tmp_path)
+    sid="a"*32
+    p=b.root/sid;p.mkdir();(p/"owner-attach").touch()
+    def unavailable(*args):raise RuntimeError("not approved")
+    monkeypatch.setattr(b,"connect",unavailable)
+    monkeypatch.setattr(b,"launch",lambda *a:pytest.fail("must not launch owner Chrome"))
+    with pytest.raises(RuntimeError):b.resume(sid)
+    assert b.close(sid)=={"status":"detached","owner_browser_untouched":True}
