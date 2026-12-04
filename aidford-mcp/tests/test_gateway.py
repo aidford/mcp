@@ -88,11 +88,11 @@ def test_runtime_serializes_by_default(tmp_path):
 
 
 def test_trusted_mcp_reconnect(tmp_path):
-    import anyio,json,subprocess,sqlite3
+    import anyio,json,subprocess,sqlite3,os
     from mcp import ClientSession,StdioServerParameters
     from mcp.client.stdio import stdio_client
     w=make(tmp_path,"Demo")
-    params=StdioServerParameters(command=sys.executable,args=["-m","aidford_mcp.cli","--repo",str(w.repo),"--project","Demo","--data",str(w.data),"serve","--session","browser1","--trusted-runtime"])
+    params=StdioServerParameters(command=sys.executable,args=["-m","aidford_mcp.cli","--repo",str(w.repo),"--project","Demo","--data",str(w.data),"serve","--session","browser1","--trusted-runtime"],env=dict(os.environ))
     async def scenario():
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as session:
@@ -100,21 +100,21 @@ def test_trusted_mcp_reconnect(tmp_path):
                 assert "aidford_run" in {t.name for t in (await session.list_tools()).tools}
                 a={"job_id":"reconnect01","command":"import time; time.sleep(1); print('alive')","shell":"python"}
                 r=await session.call_tool("aidford_run",a)
-                assert not r.isError,r
-                assert (r.structuredContent or json.loads(r.content[0].text))["job_id"]=="reconnect01"
+                assert not r.is_error,r
+                assert (r.structured_content or json.loads(r.content[0].text))["job_id"]=="reconnect01"
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as session:
                 await session.initialize()
                 with anyio.fail_after(20):
                     while True:
                         r=await session.call_tool("aidford_status",{"job_id":"reconnect01"})
-                        assert not r.isError,r
-                        data=r.structuredContent or json.loads(r.content[0].text)
+                        assert not r.is_error,r
+                        data=r.structured_content or json.loads(r.content[0].text)
                         if data["state"] not in {"queued","running"}:break
                         await anyio.sleep(.2)
                 assert data["state"]=="succeeded" and "alive" in data["output"]
                 r=await session.call_tool("aidford_run",a)
-                assert not r.isError and (r.structuredContent or json.loads(r.content[0].text))["state"]=="succeeded"
+                assert not r.is_error and (r.structured_content or json.loads(r.content[0].text))["state"]=="succeeded"
     host=subprocess.Popen([sys.executable,"-m","aidford_mcp.cli","--repo",str(w.repo),"--project","Demo","--data",str(w.data),"runtime-host"],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         runtime=Runtime(w,external=True)

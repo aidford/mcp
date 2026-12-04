@@ -210,7 +210,7 @@ def register(mcp,gateway):
     @mcp.tool()
     def browser_screenshot(session_id:str,tab:int=0,project:str|None=None):
         """Capture the selected browser tab as an actual PNG image."""
-        from mcp.server.fastmcp import Image
+        from mcp.server.mcpserver import Image
         return Image(data=call(engine(project).screenshot,session_id,tab),format="png")
     @mcp.tool()
     def browser_close(session_id:str,project:str|None=None)->dict:
