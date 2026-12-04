@@ -194,6 +194,9 @@ class Authority:
         return t.r.work_call("get",ref.space_id,ref.path,expected_role="bot",expected_actor=actor)
     def job_binding(self,project,path,expected,actor):
         c=self.executor_card(project,path,actor)
+        ready=self.tracker(project,actor).readiness(c["space"],path)
+        if not ready["dependencies_ready"]:raise PermissionError("canonical dependency no longer accepted")
+        if ready["version"]!=c["version"]:raise Conflict("card changed during dependency check")
         if c["version"]!=expected:raise Conflict("stale card")
         lease=c.get("lease") or {}
         if c["mode"]!="bot" or c["execution"]!="running" or lease.get("actor")!=actor or lease.get("role")!="bot" or lease.get("expires",0)<=time.time():raise PermissionError("active canonical executor lease required")
@@ -217,4 +220,7 @@ def validate_worker_binding(binding,repo):
     a=Authority(path,ws)
     if a.digest!=binding["policy_digest"] or Path(repo).resolve()!=Path(a.check(binding["project"])["repo"]).resolve():raise PermissionError("stale authority or repository")
     c=a.executor_card(binding["project"],binding["card_path"],binding["actor"]);lease=c.get("lease") or {}
+    ready=a.tracker(binding["project"],binding["actor"]).readiness(c["space"],c["path"])
+    if not ready["dependencies_ready"]:raise PermissionError("canonical dependency no longer accepted")
+    if ready["version"]!=c["version"]:raise Conflict("card changed during dependency check")
     if c["id"]!=binding["card_id"] or c["execution"]!="running" or lease.get("actor")!=binding["actor"] or not binding.get("lease_id") or lease.get("id")!=binding["lease_id"] or lease.get("expires",0)<=time.time():raise PermissionError("executor lease revoked or expired")

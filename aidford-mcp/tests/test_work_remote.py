@@ -13,6 +13,9 @@ def test_remote_authority_uses_scoped_work(tmp_path):
     r=SpaceRegistry(tmp_path/"core");owner=Principal(subject="fixture")
     t=Tracker(r,owner);p=t.project("Demo")
     c=t.create(p["space"],p["path"],"Task",mode="bot")
+    dep=t.create(p["space"],p["path"],"Prerequisite",mode="manual")
+    dep=t.command(dep["space"],dep["path"],dep["version"],"move",{"status":"done"},"human","dep-done")
+    c=t.command(c["space"],c["path"],c["version"],"link_add",{"kind":"depends_on","path":dep["path"]},"human","dep-link")
     c=t.command(c["space"],c["path"],c["version"],"start",{},"human","start")
     repo=tmp_path/"repo";repo.mkdir()
     sock=socket.socket();sock.bind(("127.0.0.1",0));sock.listen(128)
@@ -41,7 +44,7 @@ def test_remote_authority_uses_scoped_work(tmp_path):
         cfg=dict(schema=1,epoch="fixture",projects={"demo":{"space":p["space"],"path":p["path"],"repo":str(repo)}},owner_connection=str(mem),owner_binding=str(bind),connection_id=Authority._connection(url,owner.subject),server_authority=auth,work_profiles={"reader":profiles["reader"],"actors":{"chat-fixture":profiles["bot"]}})
         policy.write_text(json.dumps(cfg,ensure_ascii=False),encoding="utf8")
         a=Authority(policy,{"demo":SimpleNamespace(repo=repo)})
-        assert a.tasks("demo")[0]["version"]==c["version"]
+        assert next(x for x in a.tasks("demo") if x["path"]==c["path"])["version"]==c["version"]
         who="chat-fixture"
         with pytest.raises(PermissionError,match="no approved Work identity"):
             a.command("demo",c["path"],c["version"],"claim",{"ttl":120},"unknown","foreign")
@@ -78,6 +81,11 @@ asyncio.run(protocol())
         assert c["lease"]["actor"]=="chat-fixture"
         c=a.command("demo",c["path"],c["version"],"plan",{"criteria":["test"]},who,"plan")
         assert t.get(c["space"],c["path"])==c
+        assert a.job_binding("demo",c["path"],c["version"],who)["lease_id"]==c["lease"]["id"]
+        dep=t.command(dep["space"],dep["path"],dep["version"],"move",{"status":"working"},"human","dep-reopen")
+        with pytest.raises(PermissionError,match="dependency"):
+            a.job_binding("demo",c["path"],c["version"],who)
+        dep=t.command(dep["space"],dep["path"],dep["version"],"move",{"status":"done"},"human","dep-restore")
         assert a.job_binding("demo",c["path"],c["version"],who)["lease_id"]==c["lease"]["id"]
         # Revoking the profile's binding on Core stops new actions.
         f.write_text(json.dumps(rows[:2]))
