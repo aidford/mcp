@@ -52,6 +52,17 @@ automatic restart of the command. Inspect actual state before recovery.
 Output is best-effort redacted, not a guarantee against sensitive data leakage.
 Do not print credentials or put them into command strings or checkpoints.
 
+## Background execution on Windows
+
+For the persistent Windows scheduled tasks, launch `scripts/windows-background.py`
+with the environment's `pythonw.exe`. Place the launcher and
+`background-tasks.json` in the local installation directory. Store the previous
+scheduled action's `Execute`, `Arguments`, and `WorkingDirectory` under
+`runtime` and `tunnel`. The launcher keeps output in
+`runtime-background.log` or `tunnel-background.log`.
+Use `pythonw.exe` for the tunnel's stdio wrapper and `CREATE_NO_WINDOW` for
+the Python process it starts. Keep its stdin and stdout connected to the tunnel.
+
 ## Scope and rollout
 This release adds a browser-first engineering gateway; existing contract tools
 remain scoped to the default project. The new cross-project context and runtime

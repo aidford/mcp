@@ -2,7 +2,7 @@
 from __future__ import annotations
 import ast, json, sqlite3, time, subprocess, importlib
 from pathlib import Path, PurePosixPath
-from .gates import git
+from .gates import background_process_options, git
 from .workspace import allowed_source
 
 MAX_FILE=250_000
@@ -49,7 +49,7 @@ def blob_batch(repo,entries):
     def read_group(items):
         if not items:return {}
         request=("\n".join(dict.fromkeys(b for b,size in items))+"\n").encode("ascii")
-        r=subprocess.run(["git","-C",str(repo),"cat-file","--batch"],input=request,capture_output=True,timeout=45)
+        r=subprocess.run(["git","-C",str(repo),"cat-file","--batch"],input=request,capture_output=True,timeout=45,**background_process_options())
         if r.returncode:raise RuntimeError("git batch read failed")
         out={};pos=0
         while pos<len(r.stdout):

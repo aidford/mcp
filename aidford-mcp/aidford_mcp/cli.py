@@ -3,7 +3,7 @@ import argparse, json, sys, uuid, shutil, os
 from pathlib import Path
 from aidford_core.contracts import SessionContract
 from aidford_core.workspace import Workspace
-from aidford_core.gates import git
+from aidford_core.gates import background_process_options, git
 
 def server(workspace, session, port=8000, registry=None, trusted_runtime=False, external_runtime=True):
     from mcp.server.fastmcp import FastMCP
@@ -245,7 +245,7 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         if not query.strip() or len(query)>1000 or offset<0 or not 1<=limit<=200: raise ValueError("invalid grep")
         target=gateway.workspace(project)
         head=git(target.repo,"rev-parse","HEAD")
-        result=subprocess.run(["git","--no-pager","grep","--threads=1","-n","-I","-F","-e",query,head,"--"],cwd=target.repo,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        result=subprocess.run(["git","--no-pager","grep","--threads=1","-n","-I","-F","-e",query,head,"--"],cwd=target.repo,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30,**background_process_options())
         if result.returncode not in {0,1}:raise RuntimeError("git grep failed")
         rows=[]
         for line in result.stdout.decode("utf-8",errors="replace").splitlines():

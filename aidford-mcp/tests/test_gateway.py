@@ -133,3 +133,17 @@ def test_trusted_mcp_reconnect(tmp_path):
         anyio.run(scenario)
     finally:
         host.terminate();host.wait(timeout=10)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console behavior")
+def test_runtime_worker_command_has_no_console(tmp_path):
+    runtime = Runtime(make(tmp_path, "Demo"))
+    runtime.start(
+        "windows-no-console",
+        ["import ctypes; print('console:', bool(ctypes.windll.kernel32.GetConsoleWindow()))"],
+        "python",
+        15,
+    )
+    status = wait(runtime, "windows-no-console")
+    assert status["state"] == "succeeded", status
+    assert "console: False" in status["output"]

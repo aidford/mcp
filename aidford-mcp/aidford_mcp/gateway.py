@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 from aidford_core.workspace import Workspace
-from aidford_core.gates import git
+from aidford_core.gates import background_process_options, git
 
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "unknown"}
 ID = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
@@ -142,7 +142,7 @@ def shell_args(shell,command):
 
 def stop_tree(p):
     if os.name=="nt":
-        subprocess.run(["taskkill","/PID",str(p.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+        subprocess.run(["taskkill","/PID",str(p.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15,**background_process_options())
     else:
         try: os.killpg(p.pid,signal.SIGKILL)
         except ProcessLookupError: pass
@@ -188,7 +188,7 @@ def worker(root,id):
                 if time.monotonic()>=deadline: state="timed_out"; code=None; break
                 update("UPDATE jobs SET step=?,heartbeat=? WHERE id=?",(i,time.time(),id))
                 f.write(("\n--- step %d ---\n"%i).encode())
-                kw={"creationflags":subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=="nt" else {"start_new_session":True}
+                kw=background_process_options() if os.name=="nt" else {"start_new_session":True}
                 p=subprocess.Popen(shell_args(spec["shell"],cmd),cwd=spec["repo"],stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT,**kw)
                 while p.poll() is None:
                     update("UPDATE jobs SET heartbeat=? WHERE id=?",(time.time(),id))
@@ -309,7 +309,7 @@ class Gateway:
         rows=w.state.list()
         for row in rows:
             sha=integrated.get(row["id"])
-            if row["status"]!="accepted" or not sha or subprocess.run(["git","merge-base","--is-ancestor",sha,head],cwd=w.repo,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+            if row["status"]!="accepted" or not sha or subprocess.run(["git","merge-base","--is-ancestor",sha,head],cwd=w.repo,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**background_process_options()).returncode:
                 pending.append({"id":row["id"],"status":row["status"],"integrated":bool(sha)})
         cards=w.memory.tasks(w.project)
         return {"project":w.project,"head":head,"total_contracts":len(rows),"pending_contracts":pending,

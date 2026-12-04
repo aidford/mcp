@@ -5,8 +5,12 @@ from .contracts import TaskContract, relative
 
 class GateError(RuntimeError): pass
 
+def background_process_options():
+    """Keep Windows console subprocesses off the desktop without changing their I/O."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
 def git(repo, *args, binary=False, timeout=45):
-    p=subprocess.run(["git","-C",str(repo),*args],capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout)
+    p=subprocess.run(["git","-C",str(repo),*args],capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,**background_process_options())
     if p.returncode: raise GateError(p.stderr.decode(errors="replace")[-2000:])
     return p.stdout if binary else p.stdout.decode("utf-8",errors="strict").strip()
 
@@ -65,7 +69,7 @@ def pytest_run(repo, paths, timeout):
     env=dict(os.environ,PYTHONDONTWRITEBYTECODE="1",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     with tempfile.TemporaryDirectory(prefix="aidford-junit-") as td:
         report=Path(td)/"report.xml"
-        p=subprocess.run([sys.executable,"-m","pytest","-q","-p","no:cacheprovider","--junitxml="+str(report),*paths],cwd=repo,env=env,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout)
+        p=subprocess.run([sys.executable,"-m","pytest","-q","-p","no:cacheprovider","--junitxml="+str(report),*paths],cwd=repo,env=env,capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,**background_process_options())
         cases={}
         if report.is_file():
             try:
