@@ -1,0 +1,194 @@
+"""Canonical Core memory adapter for owner-configured multi-project MCP.
+
+No local write fallback. Operational job/checkpoint state remains in Workspace.
+The authority file is owner-local configuration, not a second memory store.
+"""
+from __future__ import annotations
+import hashlib,json,os,re,time
+from pathlib import Path
+from aidford_core.spaces import Principal,NoteRef
+from aidford_core.memory import frontmatter,Conflict,version
+from aidford_core.contracts import relative
+
+P="\u041f\u0440\u043e\u0435\u043a\u0442\u044b/"
+T="/\u0417\u0430\u0434\u0430\u0447\u0438/"
+class Authority:
+    def __init__(self,policy_path,workspaces,registry=None,principal=None):
+        self.path=Path(policy_path);self.workspaces=workspaces
+        self.policy=self._load()
+        self.epoch=self.policy["epoch"]
+        self.digest=self._digest(self.policy)
+        if registry is None:
+            from aidford_projects.remote import RemoteRegistry
+            owner=Path(self.policy["owner_connection"])
+            cfg=json.loads(owner.read_text(encoding="utf8"))
+            binding=json.loads(Path(self.policy["owner_binding"]).read_text(encoding="utf8"))
+            self.connection_id=self._connection(cfg["endpoint"],binding["owner"])
+            if self.connection_id!=self.policy["connection_id"]:raise PermissionError("Core authority endpoint or principal changed")
+            expected=self.policy["server_authority"]
+            class GuardedRegistry(RemoteRegistry):
+                def call(self,operation,**q):
+                    if operation!="authority":q={**q,**expected}
+                    return super().call(operation,**q)
+            self.r=GuardedRegistry(cfg["endpoint"],cfg["owner"])
+            if self.r.call("authority")!=expected:raise PermissionError("wrong Core registry or stale authority epoch")
+            self.p=Principal(subject=binding["owner"])
+        else:
+            self.r=registry;self.p=principal;self.connection_id=None
+        self._validate()
+    @staticmethod
+    def _digest(v):return hashlib.sha256(json.dumps(v,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    @staticmethod
+    def _connection(url,subject):return Authority._digest([url.rstrip("/"),subject])
+    def _load(self):
+        x=json.loads(self.path.read_text(encoding="utf8"))
+        if x.get("schema")!=1 or not isinstance(x.get("epoch"),str) or not x["epoch"] or not isinstance(x.get("projects"),dict):raise ValueError("invalid canonical authority policy")
+        return x
+    def _validate(self):
+        if set(self.policy["projects"])!=set(self.workspaces):raise PermissionError("incomplete project bindings")
+        identities=set()
+        for key,row in self.policy["projects"].items():
+            if set(row)!={"space","path","repo"} or Path(row["repo"]).resolve()!=Path(self.workspaces[key].repo).resolve():raise PermissionError("repository identity mismatch")
+            path=row["path"]
+            if not path.startswith(P) or len(path.split("/"))!=2 or relative(path)!=path:raise PermissionError("project path")
+            ident=(row["space"],path)
+            if ident in identities:raise PermissionError("duplicate project authority")
+            identities.add(ident)
+    def check(self,project):
+        if self._digest(self._load())!=self.digest:raise PermissionError("authority changed; reconnect MCP")
+        if self.connection_id is not None:
+            cfg=json.loads(Path(self.policy["owner_connection"]).read_text(encoding="utf8"))
+            binding=json.loads(Path(self.policy["owner_binding"]).read_text(encoding="utf8"))
+            if self._connection(cfg["endpoint"],binding["owner"])!=self.connection_id:raise PermissionError("authority connection changed; reconnect")
+        if project not in self.workspaces:raise PermissionError("explicit known project required")
+        row=self.policy["projects"][project]
+        if Path(row["repo"]).resolve()!=Path(self.workspaces[project].repo).resolve():raise PermissionError("repository identity changed")
+        return row
+    def binding(self,project):
+        row=self.check(project)
+        return {"authority_epoch":self.epoch,"registry_id":self.policy.get("server_authority",{}).get("registry_id"),"space":row["space"],"path":row["path"],"source":"Core","project":project}
+    def ref(self,project,path):
+        row=self.check(project)
+        if not isinstance(path,str) or relative(path)!=path or not path.startswith(row["path"]+"/"):raise PermissionError("outside canonical project")
+        return NoteRef(space_id=row["space"],path=path)
+    def resolve(self,path):
+        matches=[p for p,row in self.policy["projects"].items() if isinstance(path,str) and path.startswith(row["path"]+"/")]
+        if len(matches)!=1:raise PermissionError("explicit canonical project path required")
+        return matches[0]
+    def read(self,project,path,section=None):
+        n=self.r.read(self.p,self.ref(project,path))
+        text=n["text"]
+        if section:
+            lines=text.splitlines();start=None;level=0
+            for i,line in enumerate(lines):
+                m=re.match(r"^(#{1,6}) (.+)",line)
+                if not m:continue
+                if start is not None and len(m[1])<=level:text="\n".join(lines[start:i]);break
+                if start is None and section.casefold() in m[2].casefold():start=i;level=len(m[1])
+            else:text="\n".join(lines[start:]) if start is not None else ""
+        return {"path":path,"text":text,"version":n["version"]}
+    def _notes(self,project,cards_only=False):
+        row=self.check(project);sid=row["space"];prefix=row["path"]+"/"
+        if cards_only and hasattr(self.r,"project_snapshot"):
+            snap=self.r.project_snapshot(self.p,sid,row["path"])
+            if snap is not None:
+                if not isinstance(snap,dict) or snap.get("more") or snap.get("next_cursor"):raise ValueError("incomplete Core snapshot")
+                notes=snap["notes"]
+                if any(n["ref"]["space_id"]!=sid or not n["ref"]["path"].startswith(prefix) for n in notes):raise PermissionError("snapshot scope")
+                return notes
+        if not cards_only and hasattr(self.r,"call"):
+            try:
+                return self.r.call("project_notes",space_id=sid,path=row["path"])
+            except ValueError:
+                # Fallback is remote Core, never local writable memory.
+                pass
+        return [n for n in self.r.notes(self.p,sid) if n["ref"]["path"].startswith(prefix)]
+    def tasks(self,project):
+        row=self.check(project);prefix=row["path"]+T
+        out=[]
+        for n in self._notes(project,True):
+            path=n["ref"]["path"]
+            if not path.startswith(prefix) or "/" in path[len(prefix):]:continue
+            if "text" not in n:n=self.read(project,path)
+            props,_=frontmatter(n["text"])
+            out.append({"path":path,"title":props.get("title",Path(path).stem),"properties":props,"version":n["version"]})
+        return sorted(out,key=lambda x:(str(x["properties"].get("status","")),str(x["path"])))
+    def list(self,project):return [{"path":n["ref"]["path"],"version":n["version"]} for n in self._notes(project)]
+    def brief(self,project):
+        row=self.check(project);name=row["path"].rsplit("/",1)[1];out={}
+        for leaf in (name+".md","\u0421\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435.md","HANDOFF.md"):
+            try:out[leaf]=self.read(project,row["path"]+"/"+leaf)["text"][-4000:]
+            except FileNotFoundError:pass
+        return out
+    def search(self,project,query,limit=20):
+        self.check(project)
+        if not query.strip():return []
+        out=[];terms=query.casefold().split()
+        for row in self._notes(project):
+            path=row["ref"]["path"];n=row if "text" in row else self.read(project,path)
+            body=n["text"];fold=body.casefold()
+            if all(t in fold or t in path.casefold() for t in terms):
+                i=max(0,fold.find(terms[0])-80);out.append({"path":path,"excerpt":body[i:i+250]})
+                if len(out)>=limit:break
+        return out
+    def write(self,project,path,text,mode,expected=None):
+        ref=self.ref(project,path)
+        # Cards are exclusively managed by the same Projects FSM.
+        if T in path:raise PermissionError("use aidford_card; direct task edits forbidden")
+        journal=ref.path.rsplit("/",1)[1].casefold() in {"\u0440\u0435\u0448\u0435\u043d\u0438\u044f.md","handoff.md"}
+        if journal and mode=="replace":raise PermissionError("use journal append")
+        if mode=="append" and journal:
+            old=self.read(project,path)
+            if expected is not None and expected!=old["version"]:raise Conflict("stale note")
+            return self.r.write(self.p,ref,text,"append",old["version"])
+        if mode=="append":
+            old=self.read(project,path)
+            if expected is not None and expected!=old["version"]:raise Conflict("stale note")
+            text=old["text"]+"\n\n"+text;mode="replace";expected=old["version"]
+        if mode=="replace" and not expected:raise Conflict("expected version required")
+        # Preserve append-only decision and handoff journals through Core's append API.
+        n=self.r.write(self.p,ref,text,mode,expected)
+        return {"path":path,"version":n["version"],"text":n["text"]}
+    def handoff(self,project,text):
+        row=self.check(project);ref=self.ref(project,row["path"]+"/HANDOFF.md")
+        try:n=self.r.read(self.p,ref)
+        except FileNotFoundError:return self.r.write(self.p,ref,text,"create")
+        # Core append journal is serialized by Core. Never retry uncertain writes.
+        return self.r.write(self.p,ref,text,"append",n["version"])
+    def tracker(self,project):
+        self.check(project)
+        from aidford_projects.engine import Tracker
+        return Tracker(self.r,self.p)
+    def card(self,project,path):
+        ref=self.ref(project,path);t=self.tracker(project);c=t.get(ref.space_id,ref.path)
+        return c
+    def command(self,project,path,expected,action,data,actor,command_id):
+        ref=self.ref(project,path);t=self.tracker(project)
+        if action not in {"claim","heartbeat","release","plan","checkpoint","ask","submit","comment","move","block"}:raise PermissionError("executor action")
+        return t.command(ref.space_id,ref.path,expected,action,data,"bot",command_id,actor)
+    def job_binding(self,project,path,expected,actor):
+        c=self.card(project,path)
+        if c["version"]!=expected:raise Conflict("stale card")
+        lease=c.get("lease") or {}
+        if c["mode"]!="bot" or c["execution"]!="running" or lease.get("actor")!=actor or lease.get("role")!="bot" or lease.get("expires",0)<=time.time():raise PermissionError("active canonical executor lease required")
+        return {**self.binding(project),"card_path":path,"card_id":c["id"],"card_version":expected,"actor":actor,"lease_id":lease.get("id"),"policy_digest":self.digest}
+
+def from_gateway(gateway,registry):
+    """Authority is opt-in for standalone; the deployed owner wrapper requires it."""
+    required=os.environ.get("AIDFORD_REQUIRE_CANONICAL_MEMORY")=="1"
+    explicit=os.environ.get("AIDFORD_MEMORY_AUTHORITY")
+    path=Path(explicit) if explicit else (Path(registry).parent/"canonical-memory-authority.json" if registry else None)
+    if path is not None and path.is_file():return Authority(path,gateway.workspaces)
+    if required or explicit:raise PermissionError("canonical authority unavailable; no local fallback")
+    return None
+
+def validate_worker_binding(binding,repo):
+    """Recheck trusted host policy and the live lease; never read a local card replica."""
+    from types import SimpleNamespace
+    path=Path(os.environ.get("LOCALAPPDATA",""))/"Aidford"/"mcp-0.3.0"/"canonical-memory-authority.json"
+    policy=json.loads(path.read_text(encoding="utf8"))
+    ws={k:SimpleNamespace(repo=v["repo"]) for k,v in policy["projects"].items()}
+    a=Authority(path,ws)
+    if a.digest!=binding["policy_digest"] or Path(repo).resolve()!=Path(a.check(binding["project"])["repo"]).resolve():raise PermissionError("stale authority or repository")
+    c=a.card(binding["project"],binding["card_path"]);lease=c.get("lease") or {}
+    if c["id"]!=binding["card_id"] or c["execution"]!="running" or lease.get("actor")!=binding["actor"] or not binding.get("lease_id") or lease.get("id")!=binding["lease_id"] or lease.get("expires",0)<=time.time():raise PermissionError("executor lease revoked or expired")

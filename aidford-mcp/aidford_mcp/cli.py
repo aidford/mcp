@@ -4,6 +4,7 @@ from pathlib import Path
 from aidford_core.contracts import SessionContract
 from aidford_core.workspace import Workspace
 from aidford_core.gates import git
+from .process import background_process_options
 
 def server(workspace, session, port=8000, registry=None, trusted_runtime=False, external_runtime=True):
     from mcp.server.fastmcp import FastMCP
@@ -16,6 +17,8 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
     if session.role=="worker":jobs.recover()
     def writable():
         if session.role != "worker": raise PermissionError("read-only session")
+    def legacy_memory_guard():
+        if gateway.authority is not None:raise PermissionError("legacy local memory disabled; use aidford_memory or aidford_card with explicit project")
     def scoped(path):
         if not path.startswith(f"Проекты/{w.project}/"): raise PermissionError("outside project memory")
         return path
@@ -37,64 +40,78 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
     @mcp.tool()
     def memory_brief() -> dict:
         """Start or resume work: current project memory and open contracts."""
+        legacy_memory_guard()
         return {"project":w.project,"memory":w.memory.brief(w.project),"cards":w.memory.tasks(w.project),"contracts":[{"id":r["id"],"status":r["status"]} for r in w.state.list()]}
     @mcp.tool()
     def memory_read(path:str,section:str|None=None)->dict:
         """Read project Markdown and its current version."""
+        legacy_memory_guard()
         return w.memory.read(scoped(path),section)
     @mcp.tool()
     def memory_search(query:str)->list:
         """Search canonical project notes."""
+        legacy_memory_guard()
         return [r for r in w.memory.search(query,50) if r["path"].startswith(f"Проекты/{w.project}/")]
     @mcp.tool()
     def memory_write(path:str,text:str,mode:str="append",version:str|None=None)->dict:
         """Write project notes; replace requires the version obtained by memory_read."""
+        legacy_memory_guard()
         writable()
         return w.memory.write(scoped(path),text,mode,session.id,w.project,version)
     @mcp.tool()
     def memory_changes(since:int=0)->list:
         """Read changes with monotonically increasing cursor."""
+        legacy_memory_guard()
         return [r for r in w.memory.changes(since) if r["path"].startswith(f"Проекты/{w.project}/")]
     @mcp.tool()
     def memory_handoff(text:str)->dict:
         """Append a compact handoff. Store conclusions and evidence, not secrets or raw logs."""
+        legacy_memory_guard()
         writable()
         return w.memory.handoff(w.project,text,session.id)
     @mcp.tool()
     def memory_list()->list:
         """List allowed notes and current versions."""
+        legacy_memory_guard()
         return w.memory.list(w.project)
     @mcp.tool()
     def memory_graph()->list:
         """Return explicit links from the project's Markdown notes."""
+        legacy_memory_guard()
         return w.memory.graph(w.project)
     @mcp.tool()
     def task_move(path:str,column:str,version:str)->dict:
         """Move a project card using its current version."""
+        legacy_memory_guard()
         writable()
         return w.memory.task_move(scoped(path),column,session.id,w.project,version)
     @mcp.tool()
     def task_set(path:str,property:str,value:str|int|list[str]|None,version:str)->dict:
         """Update due, pos or tags of a card; reject stale versions."""
+        legacy_memory_guard()
         writable()
         return w.memory.task_set(scoped(path),property,value,session.id,w.project,version)
     @mcp.tool()
     def task_list()->list:
         """List human-readable project cards."""
+        legacy_memory_guard()
         return w.memory.tasks(w.project)
     @mcp.tool()
     def task_add(title:str,text:str,column:str="Очередь")->dict:
         """Create a project card, not an approved executable contract."""
+        legacy_memory_guard()
         writable()
         return w.memory.task_add(w.project,title,text,session.id,column)
     @mcp.tool()
     def task_claim(path:str)->str:
         """Claim a card for this session."""
+        legacy_memory_guard()
         writable()
         w.memory.claim(scoped(path),session.id,w.project)
         return "claimed"
     @mcp.tool()
     def task_release(path:str)->str:
+        legacy_memory_guard()
         writable()
         w.memory.release(scoped(path),session.id)
         return "released"
@@ -180,6 +197,8 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         return ProjectIndex(w).impact(path)
     from .gateway import Gateway
     gateway=Gateway(w,session,registry,trusted_runtime,external_runtime)
+    from .canonical_tools import register as register_canonical_tools
+    register_canonical_tools(mcp,gateway)
     from .browser import register as register_browser
     register_browser(mcp,gateway)
     @mcp.tool()
@@ -187,9 +206,17 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         """Discover owner-configured projects and capabilities. No model inference is invoked."""
         return {"projects":list(gateway.workspaces),"default":gateway.default,"trusted_runtime":gateway.trusted}
     @mcp.tool()
-    def aidford_context(project:str|None=None,query:str="",budget:int=16000)->dict:
+    def aidford_context(project:str|None=None,query:str="",budget:int=16000,chat_id:str|None=None)->dict:
         """Start a browser chat or resume work with bounded project state, relevant memory, tasks, Git and recent jobs."""
-        return gateway.context(project,query,budget)
+        return gateway.context(project,query,budget,chat_id)
+    @mcp.tool()
+    def aidford_session(project:str,chat_id:str)->dict:
+        """Register this chat under its explicit project using a stable per-chat identifier."""
+        return gateway.register_chat(project,chat_id).model_dump()
+    @mcp.tool()
+    def aidford_cards(project:str,offset:int=0,limit:int=100)->dict:
+        """List the actual project board with total and status counts independent of context budget."""
+        return gateway.cards(project,offset,limit)
     @mcp.tool()
     def aidford_read(project:str|None=None,paths:list[str]|None=None,start:int=1,limit:int=200)->dict:
         """Read multiple committed source files with SHA and bounded numbered line ranges."""
@@ -239,7 +266,7 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         if not query.strip() or len(query)>1000 or offset<0 or not 1<=limit<=200: raise ValueError("invalid grep")
         target=gateway.workspace(project)
         head=git(target.repo,"rev-parse","HEAD")
-        result=subprocess.run(["git","--no-pager","grep","--threads=1","-n","-I","-F","-e",query,head,"--"],cwd=target.repo,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        result=subprocess.run(["git","--no-pager","grep","--threads=1","-n","-I","-F","-e",query,head,"--"],cwd=target.repo,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30,**background_process_options())
         if result.returncode not in {0,1}:raise RuntimeError("git grep failed")
         rows=[]
         for line in result.stdout.decode("utf-8",errors="replace").splitlines():
@@ -264,9 +291,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         """Inspect integrated contract evidence and cards. Does not mark tasks complete."""
         return gateway.completion(project)
     @mcp.tool()
-    def aidford_checkpoint(run_id:str,summary:str,next_steps:list[str],job_ids:list[str],project:str|None=None,expected_revision:int|None=None)->dict:
+    def aidford_checkpoint(run_id:str,summary:str,next_steps:list[str],job_ids:list[str],project:str|None=None,expected_revision:int|None=None,chat_id:str|None=None)->dict:
         """Persist browser-chat progress independently of conversation history. Use expected_revision=0 for a new run; subsequent writes use the returned revision. Do not store raw sensitive data."""
-        return gateway.checkpoint(run_id,summary,next_steps,job_ids,project,expected_revision)
+        return gateway.checkpoint(run_id,summary,next_steps,job_ids,project,expected_revision,chat_id)
     @mcp.tool()
     def aidford_runs(project:str|None=None)->list:
         """Discover saved browser-chat checkpoints, so a new conversation can resume without knowing the old ID."""
@@ -277,13 +304,15 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         return gateway.resume(run_id,project)
     if gateway.trusted:
         @mcp.tool()
-        def aidford_run(job_id:str,command:str,project:str|None=None,shell:str="bash",timeout:int=600,parallel:bool=False)->dict:
+        def aidford_run(job_id:str,command:str,project:str|None=None,shell:str="bash",timeout:int=600,parallel:bool=False,chat_id:str|None=None)->dict:
             """Run an owner-authorized local command. Job ID is idempotent. Poll aidford_status. Do not pass or request secrets."""
-            return gateway.runtime(project).start(job_id,[command],shell,timeout,parallel)
+            actor = gateway.register_chat(project,chat_id).id if chat_id is not None else None
+            return gateway.runtime(project).start(job_id,[command],shell,timeout,parallel,actor)
         @mcp.tool()
-        def aidford_batch(job_id:str,commands:list[str],project:str|None=None,shell:str="bash",timeout:int=1200,parallel:bool=False)->dict:
+        def aidford_batch(job_id:str,commands:list[str],project:str|None=None,shell:str="bash",timeout:int=1200,parallel:bool=False,chat_id:str|None=None)->dict:
             """Run sequential local steps, stop on failure, preserve logs and evidence, continue if the MCP connection drops."""
-            return gateway.runtime(project).start(job_id,commands,shell,timeout,parallel)
+            actor = gateway.register_chat(project,chat_id).id if chat_id is not None else None
+            return gateway.runtime(project).start(job_id,commands,shell,timeout,parallel,actor)
         @mcp.tool()
         def aidford_status(job_id:str,project:str|None=None,offset:int=0,limit:int=12000)->dict:
             """Get actual job state and bounded log output. Unknown means inspect, never repeat blindly."""

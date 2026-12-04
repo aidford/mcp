@@ -74,12 +74,17 @@ def test_runtime_serializes_by_default(tmp_path):
     w=make(tmp_path,"Demo");r=Runtime(w)
     r.start("serial01",["import time; time.sleep(60)"],"python",20)
     try:
-        with pytest.raises(RuntimeError):r.start("serial02",["print(2)"],"python",10)
+        r.start("serial02",["print(2)"],"python",10)
+        time.sleep(.7)
+        assert r.status("serial02")["state"]=="queued"
         r.start("serial03",["print(3)"],"python",10,parallel=True)
         assert wait(r,"serial03")["state"]=="succeeded"
+        assert r.status("serial02")["state"]=="queued"
     finally:
         r.cancel("serial01")
         assert wait(r,"serial01")["state"]=="cancelled"
+    assert wait(r,"serial02")["state"]=="succeeded"
+
 
 
 def test_trusted_mcp_reconnect(tmp_path):

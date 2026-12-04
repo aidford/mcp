@@ -82,3 +82,7 @@ The listener is loopback-only; this is not a public OAuth endpoint. For remote
 ChatGPT use a supported secure tunnel with its own authorization and stdio.
 session_ping, session_registry and session_events expose confirmed activity
 and cursor-based events, not inferred online presence.
+
+## Canonical owner memory
+
+An owner-provided canonical-memory-authority.json binds each configured repository to an exact Core space and project path, registry identity and epoch. On the deployed tunnel the policy is required; missing or changed policy fails closed. Credentials remain in the existing owner connection configuration, never in the policy or job output. Legacy default-workspace memory/task tools are disabled in canonical mode. Use explicit aidford_memory, aidford_cards, aidford_card, aidford_run_task and aidford_report_task; ordinary standalone mode remains available without the owner policy. Bound jobs record card/actor/lease identity before dispatch, recheck the live lease before each step and during execution, and report observed results through Projects FSM. Generic shell jobs remain visibly unbound; a trusted owner shell is not a sandbox. Old processes must reconnect after cutover. No local note write fallback.
