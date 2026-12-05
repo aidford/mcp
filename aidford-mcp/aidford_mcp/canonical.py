@@ -206,6 +206,15 @@ class Authority:
     def card(self,project,path):
         ref=self.ref(project,path);t=self.tracker(project);c=t.get(ref.space_id,ref.path)
         return c
+    def receipt(self,project,path,command_id,actor=None):
+        """Read the canonical command receipt; never grant execution rights."""
+        if not isinstance(command_id,str) or not 1<=len(command_id)<=128:
+            raise ValueError("command ID required")
+        ref=self.ref(project,path);t=self.tracker(project,actor)
+        if self.remote and actor is not None:
+            return t.r.work_call("receipt",ref.space_id,ref.path,command_id=command_id,
+                                 expected_role="bot",expected_actor=actor)
+        return t.receipt(ref.space_id,ref.path,command_id)
     def command(self,project,path,expected,action,data,actor,command_id):
         ref=self.ref(project,path);t=self.tracker(project,actor)
         if action not in {"claim","heartbeat","release","plan","checkpoint","ask","submit","comment","move","block"}:raise PermissionError("executor action")

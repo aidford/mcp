@@ -27,19 +27,43 @@ def bound_run(g,project,path,version,chat_id,job_id,commands,shell,timeout,paral
 
 def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False):
     a=g.authority;who=actor(g,project,chat_id)
-    b=a.job_binding(project,path,version,who)
     if not job_ids or len(job_ids)>30:raise ValueError("provide real job IDs")
+    action="submit" if submit else "checkpoint"
+    # A lost response can leave a successful submit with no live lease.
+    # Only a confirmed, matching Core receipt permits reconciliation.
+    try:receipt=a.receipt(project,path,command_id,who)
+    except FileNotFoundError:receipt=None
+    if receipt is not None:
+        if (receipt.get("actor"),receipt.get("role"),receipt.get("action"))!=(who,"bot",action):
+            raise ValueError("receipt identity or action mismatch")
+        b={**a.binding(project),"card_path":path,"card_id":receipt["task_id"],
+           "actor":who,"policy_digest":a.digest}
+    else:
+        b=a.job_binding(project,path,version,who)
     runtime=g.runtime(project);rows=[]
     for id in dict.fromkeys(job_ids):
         row=runtime.row(id);spec=json.loads(row["spec"]);saved=spec.get("task_binding") or {}
-        for k in ("project","space","card_path","card_id","actor","lease_id","policy_digest"):
-            if b[k]!=saved.get(k):raise PermissionError("job belongs to another card or lease")
+        if receipt is not None and "lease_id" not in b:b["lease_id"]=saved.get("lease_id")
+        if not b.get("lease_id"):raise PermissionError("missing job binding lease")
+        for k in ("project","space","path","registry_id","authority_epoch","source",
+                  "card_path","card_id","actor","lease_id","policy_digest"):
+            if k not in saved or b[k]!=saved[k]:raise PermissionError("job binding belongs to another authority, card or lease")
         status=runtime.status(id)
-        if status["state"] in ("queued","running","unknown"):raise ValueError("job outcome not confirmed")
+        if status["state"] not in {"succeeded","failed","cancelled","timed_out"}:
+            raise ValueError("job outcome not confirmed")
         rows.append({"job_id":id,"state":status["state"],"exit_code":status["exit_code"],"last_confirmed":status["last_confirmed"]})
     if submit and any(r["state"]!="succeeded" or r["exit_code"]!=0 for r in rows):raise ValueError("unsuccessful job cannot submit success")
     text=json.dumps({"kind":"mcp-job-evidence","jobs":rows},ensure_ascii=False,sort_keys=True)
-    return a.command(project,path,version,"submit" if submit else "checkpoint",{"result" if submit else "text":text},who,command_id)
+    data={"result" if submit else "text":text}
+    if receipt is not None:
+        # Core's receipt signature binds exact action, payload, role and actor.
+        # Reconciliation is read-only: do not send a new transition.
+        signature=hashlib.sha256(json.dumps([action,data,"bot",who],sort_keys=True).encode()).hexdigest()
+        if receipt.get("signature")!=signature:raise ValueError("receipt payload mismatch")
+        card=a.executor_card(project,path,who)
+        if card["id"]!=receipt["task_id"]:raise PermissionError("receipt card identity changed")
+        return card
+    return a.command(project,path,version,action,data,who,command_id)
 
 def register(mcp,g):
     if g.authority is None:return
@@ -61,9 +85,12 @@ def register(mcp,g):
         return {"binding":binding,"result":result}
     @mcp.tool()
     def aidford_card(project:str,path:str,operation:str="get",chat_id:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None,command_id:str|None=None)->dict:
-        """Read or transition the exact canonical Projects card. Mutations require a host-bound executor identity, current version, command ID and FSM lease. chat_id is an optional identity assertion, never a grant."""
+        """Read, reconcile a Core command receipt, or transition the exact canonical card. Mutations require a host-bound executor identity, current version, command ID and FSM lease. chat_id is an optional identity assertion, never a grant."""
         a=g.authority
         if operation=="get":return a.card(project,path)
+        if operation=="receipt":
+            if not command_id:raise ValueError("command ID required")
+            return a.receipt(project,path,command_id)
         if operation=="command":
             if not version or not command_id or not action:raise ValueError("version/action/command_id required")
             return a.command(project,path,version,action,data or {},actor(g,project,chat_id),command_id)
@@ -79,5 +106,5 @@ def register(mcp,g):
         return bound_run(g,project,path,version,chat_id,job_id,[command],shell,timeout,parallel)
     @mcp.tool()
     def aidford_report_task(project:str,path:str,version:str,job_ids:list[str],command_id:str,submit:bool=False,chat_id:str|None=None)->dict:
-        """Record observed terminal job results on the same canonical card; submit requires successful exit codes and still needs independent acceptance."""
+        """Record observed terminal job results on the same canonical card. Reuse the exact command ID and job IDs after response loss; a matching Core receipt is reconciled without another transition. Submit requires successful exit codes and independent acceptance."""
         return job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit)
