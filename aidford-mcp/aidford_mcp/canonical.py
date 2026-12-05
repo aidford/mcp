@@ -30,7 +30,7 @@ class Authority:
             self.endpoint=cfg["endpoint"]
             self.r=RemoteRegistry(cfg["endpoint"],cfg["owner"]).pin_authority(expected)
             profiles=self.policy.get("work_profiles")
-            if not isinstance(profiles,dict) or set(profiles)!={"reader","actors"} or not isinstance(profiles["actors"],dict) or not isinstance(profiles["reader"],str):
+            if not isinstance(profiles,dict) or not {"reader","actors"}<=set(profiles) or set(profiles)-{"reader","actors","planner"} or not isinstance(profiles["actors"],dict) or not isinstance(profiles["reader"],str):
                 raise PermissionError("canonical Work profiles required; no raw task fallback")
             self.p=Principal(subject=binding["owner"])
         else:
@@ -180,6 +180,29 @@ class Authority:
             raise PermissionError("Work endpoint mismatch")
         remote=RemoteRegistry(cfg["endpoint"],cfg["credential"]).pin_authority(self.policy["server_authority"])
         return Tracker(remote,self.p)
+    def planning_call(self,project,operation,command_id,path=None,version=None,action=None,data=None):
+        """Use a separately enrolled planner, never the memory or executor identity."""
+        row=self.check(project)
+        if not self.remote:raise PermissionError("remote scoped planner required")
+        config=self.policy["work_profiles"].get("planner")
+        if not isinstance(config,dict) or set(config)!={"actor","profile"} or not config["actor"]:
+            raise PermissionError("no approved card planner")
+        if not command_id:raise ValueError("stable command ID required")
+        from aidford_core.remote import RemoteRegistry
+        cfg=json.loads(Path(config["profile"]).read_text(encoding="utf8"))
+        if set(cfg)!={"endpoint","credential"} or cfg["endpoint"].rstrip("/")!=self.endpoint.rstrip("/"):
+            raise PermissionError("planner endpoint mismatch")
+        remote=RemoteRegistry(cfg["endpoint"],cfg["credential"]).pin_authority(self.policy["server_authority"])
+        args=dict(command_id=command_id,expected_role="planner",expected_actor=config["actor"],data=data or {})
+        if operation=="create":
+            if path is not None or version is not None or action is not None:raise ValueError("creation arguments")
+            return remote.work_call("create",row["space"],row["path"],**args)
+        if operation=="command":
+            if not version or not action:raise ValueError("version and action required")
+            ref=self.ref(project,path)
+            return remote.work_call("command",ref.space_id,ref.path,expected=version,action=action,**args)
+        raise ValueError("unknown planner operation")
+
     def card(self,project,path):
         ref=self.ref(project,path);t=self.tracker(project);c=t.get(ref.space_id,ref.path)
         return c

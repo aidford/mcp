@@ -69,6 +69,11 @@ def register(mcp,g):
             return a.command(project,path,version,action,data or {},actor(g,project,chat_id),command_id)
         raise ValueError("unknown card operation")
     @mcp.tool()
+    def aidford_plan_card(project:str,operation:str,command_id:str,path:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None)->dict:
+        """Create or edit draft task material using the separately authorized project planner. Never approves, executes, accepts, archives or deletes tasks. Use exact current version for edits."""
+        if not g.trusted:raise PermissionError("trusted runtime required")
+        return g.authority.planning_call(project,operation,command_id,path,version,action,data)
+    @mcp.tool()
     def aidford_run_task(project:str,path:str,version:str,job_id:str,command:str,shell:str="powershell",timeout:int=600,parallel:bool=False,chat_id:str|None=None)->dict:
         """Execute an owner-authorized job explicitly bound to the canonical card and live executor lease."""
         return bound_run(g,project,path,version,chat_id,job_id,[command],shell,timeout,parallel)
