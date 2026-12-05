@@ -243,7 +243,7 @@ class Gateway:
             raise ValueError("provide an explicit project and stable chat id")
         workspace = self.workspace(project)
         actor = "chat-" + digest([workspace.project, chat_id])[:32]
-        session = self.session.model_copy(update={"id": actor, "project": workspace.project, "provider": "chatgpt"})
+        session = self.session.model_copy(update={"id": actor, "project": workspace.project})
         workspace.state.register(session)
         return session
 
@@ -268,6 +268,14 @@ class Gateway:
         return {"project":workspace.project,"total_cards":len(cards),"status_counts":counts,
                 "cards":page if detail else [self.card_summary(c) for c in page],
                 "next_offset":end,"more":end<len(cards)}
+
+    def search_memory(self, project, query, limit=20):
+        """Read the configured authority; never fall back after a Core denial."""
+        w=self.workspace(project)
+        if self.authority is not None:
+            return self.authority.search(w.project,query,limit)
+        return [r for r in w.memory.search(query,limit)
+                if r["path"].startswith(f"Проекты/{w.project}/")]
 
     def context(self,project=None,query="",budget=16000,chat_id=None):
         if not 2000<=budget<=100000: raise ValueError("invalid context budget")
@@ -300,7 +308,7 @@ class Gateway:
         candidates=[("recent_runs",self.runs(project)),("memory",self.authority.brief(w.project) if self.authority else w.memory.brief(w.project)),
                     ("sessions",w.state.sessions()[:15]),("changes",list(reversed(events)))]
         if query:
-            candidates.insert(0,("search",self.authority.search(w.project,query,20) if self.authority else [r for r in w.memory.search(query,20) if r["path"].startswith(f"Проекты/{w.project}/")]))
+            candidates.insert(0,("search",self.search_memory(w.project,query,20)))
             candidates.insert(1,("code",index.search(query,10)))
         omitted=[]
         for k,v in candidates:

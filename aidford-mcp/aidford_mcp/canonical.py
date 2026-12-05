@@ -126,7 +126,7 @@ class Authority:
     def list(self,project):return [{"path":n["ref"]["path"],"version":n["version"]} for n in self._notes(project)]
     def brief(self,project):
         row=self.check(project);name=row["path"].rsplit("/",1)[1];out={}
-        for leaf in (name+".md","\u0421\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435.md","HANDOFF.md"):
+        for leaf in (name+".md","\u0421\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435.md","\u0420\u0435\u0448\u0435\u043d\u0438\u044f.md","HANDOFF.md"):
             try:out[leaf]=self.read(project,row["path"]+"/"+leaf)["text"][-4000:]
             except FileNotFoundError:pass
         return out

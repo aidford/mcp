@@ -256,9 +256,13 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         if not query.strip() or not 1<=limit<=50: raise ValueError("invalid search")
         target=gateway.workspace(project)
         from aidford_core.dna import ProjectIndex
-        return {"project":target.project,"index":ProjectIndex(target).status(),
-                "notes":[r for r in target.memory.search(query,limit) if r["path"].startswith(f"Проекты/{target.project}/")],
-                "code":ProjectIndex(target).search(query,limit)}
+        index=ProjectIndex(target)
+        result={"project":target.project,"index":index.status(),
+                "notes":gateway.search_memory(target.project,query,limit),
+                "code":index.search(query,limit)}
+        if gateway.authority is not None:
+            result["memory_binding"]=gateway.authority.binding(target.project)
+        return result
     @mcp.tool()
     def aidford_grep(query:str,project:str|None=None,offset:int=0,limit:int=50)->dict:
         """Literal text search across committed source in any language, pinned to Git SHA. Results are paginated."""
