@@ -17,6 +17,7 @@ from aidford_core.gates import git
 from .process import background_process_options, background_python
 
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "unknown"}
+UNKNOWN_AFTER = 45
 ID = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
 
 def digest(obj):
@@ -44,6 +45,10 @@ class Runtime:
             step INTEGER DEFAULT 0, exit_code INTEGER, cancel INTEGER DEFAULT 0,
             detail TEXT DEFAULT '')""")
             c.execute("CREATE TABLE IF NOT EXISTS runtime_host (id INTEGER PRIMARY KEY CHECK(id=1), heartbeat REAL NOT NULL)")
+            c.execute("""CREATE TABLE IF NOT EXISTS runtime_uncertain (
+                id TEXT PRIMARY KEY, detected REAL NOT NULL, reason TEXT NOT NULL,
+                acknowledged REAL, acknowledgement TEXT)""")
+            c.execute("CREATE TABLE IF NOT EXISTS runtime_claims (id TEXT PRIMARY KEY, pid INTEGER NOT NULL)")
     def connect(self):
         c=sqlite3.connect(self.db,timeout=15)
         c.row_factory=sqlite3.Row
@@ -54,6 +59,36 @@ class Runtime:
             r=c.execute("SELECT * FROM jobs WHERE id=?",(id,)).fetchone()
         if r is None: raise KeyError(id)
         return dict(r)
+    @staticmethod
+    def _mark_unknown(c,id,reason,cutoff=None):
+        # Persist uncertainty and its execution barrier in one transaction.
+        sql="UPDATE jobs SET state='unknown',detail=?,exit_code=NULL WHERE id=? AND state='running'"
+        args=[reason,id]
+        if cutoff is not None:
+            sql+=" AND heartbeat<=?";args.append(cutoff)
+        if c.execute(sql,args).rowcount:
+            c.execute("INSERT OR IGNORE INTO runtime_uncertain(id,detected,reason) VALUES(?,?,?)",(id,time.time(),reason))
+            return True
+        return False
+    def reconcile_stale(self):
+        cutoff=time.time()-UNKNOWN_AFTER
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            for row in c.execute("SELECT id FROM jobs WHERE state='running' AND heartbeat<=?",(cutoff,)).fetchall():
+                self._mark_unknown(c,row["id"],"worker heartbeat lost; execution must be reconciled",cutoff)
+    def acknowledge_uncertain(self,id,reason):
+        # Local operator action only: acknowledge after independently checking
+        # that all subprocesses stopped and reconciling any partial effects.
+        if not ID.fullmatch(id) or not isinstance(reason,str) or not reason.strip() or len(reason)>2000:
+            raise ValueError("job ID and reconciliation evidence required")
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row=c.execute("SELECT * FROM runtime_uncertain WHERE id=?",(id,)).fetchone()
+            if row is None:raise ValueError("no unresolved execution record")
+            if row["acknowledged"] is not None:
+                if row["acknowledgement"]!=reason:raise ValueError("reconciliation already recorded")
+                return
+            c.execute("UPDATE runtime_uncertain SET acknowledged=?,acknowledgement=? WHERE id=?",(time.time(),reason,id))
     def start(self,id,commands,shell,timeout,parallel=False,actor=None,task_binding=None):
         if not ID.fullmatch(id): raise ValueError("invalid job id")
         if shell not in {"bash","powershell","cmd","python"}: raise ValueError("unknown shell")
@@ -69,13 +104,15 @@ class Runtime:
             r=c.execute("SELECT digest FROM jobs WHERE id=?",(id,)).fetchone()
             if r:
                 if r["digest"]!=sha: raise ValueError("job id already used with different arguments")
-                return self.status(id)
-            now=time.time()
-            if self.external:
-                host=c.execute("SELECT heartbeat FROM runtime_host WHERE id=1").fetchone()
-                if not host or now-host[0]>5: raise RuntimeError("Runtime host offline; start the owner-configured runtime-host process")
-            c.execute("INSERT INTO jobs(id,digest,spec,state,created,heartbeat) VALUES(?,?,?,'queued',?,?)",(id,sha,json.dumps(spec),now,now))
-        if not self.external: self.launch(id)
+                existing=True
+            else:
+                existing=False
+                now=time.time()
+                if self.external:
+                    host=c.execute("SELECT heartbeat FROM runtime_host WHERE id=1").fetchone()
+                    if not host or now-host[0]>5: raise RuntimeError("Runtime host offline; start the owner-configured runtime-host process")
+                c.execute("INSERT INTO jobs(id,digest,spec,state,created,heartbeat) VALUES(?,?,?,'queued',?,?)",(id,sha,json.dumps(spec),now,now))
+        if not self.external and not existing: self.launch(id)
         return self.status(id)
     def launch(self,id):
         try:
@@ -87,14 +124,23 @@ class Runtime:
                 c.execute("UPDATE jobs SET state='unknown',detail=? WHERE id=? AND state='queued'",(str(e),id))
             return None
     def host_tick(self,children):
+        self.reconcile_stale()
         with self.connect() as c:
             c.execute("INSERT OR REPLACE INTO runtime_host VALUES(1,?)",(time.time(),))
-            rows=c.execute("SELECT id,spec FROM jobs WHERE state='queued'").fetchall()
         for id,process in list(children.items()):
             if process.poll() is not None:
                 children.pop(id)
                 with self.connect() as c:
-                    c.execute("UPDATE jobs SET state='unknown',detail='worker exited without final evidence' WHERE id=? AND state='queued'",(id,))
+                    c.execute("BEGIN IMMEDIATE")
+                    claim=c.execute("SELECT pid FROM runtime_claims WHERE id=?",(id,)).fetchone()
+                    if claim and claim[0]==process.pid:
+                        self._mark_unknown(c,id,"worker exited without final evidence")
+                    # A losing launcher or worker that never claimed the intent
+                    # cannot mark the actual owner's work unknown. Queued is safe to resume.
+        with self.connect() as c:
+            if c.execute("SELECT 1 FROM runtime_uncertain WHERE acknowledged IS NULL LIMIT 1").fetchone():
+                return
+            rows=c.execute("SELECT id,spec FROM jobs WHERE state='queued' AND cancel=0").fetchall()
         for row in rows:
             id=row["id"]
             if id in children: continue
@@ -106,15 +152,23 @@ class Runtime:
             if child:children[id]=child
     def status(self,id,offset=0,limit=12000):
         if offset<0 or not 1<=limit<=50000: raise ValueError("invalid log range")
-        r=self.row(id)
+        if not ID.fullmatch(id):raise ValueError("invalid job id")
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            r=c.execute("SELECT * FROM jobs WHERE id=?",(id,)).fetchone()
+            if r is None:raise KeyError(id)
+            if r["state"]=="running" and time.time()-r["heartbeat"]>UNKNOWN_AFTER:
+                self._mark_unknown(c,id,"worker heartbeat lost; execution must be reconciled",time.time()-UNKNOWN_AFTER)
+                r=c.execute("SELECT * FROM jobs WHERE id=?",(id,)).fetchone()
+            r=dict(r)
+            barrier=c.execute("SELECT 1 FROM runtime_uncertain WHERE acknowledged IS NULL LIMIT 1").fetchone()
+            uncertainty=c.execute("SELECT acknowledged FROM runtime_uncertain WHERE id=?",(id,)).fetchone()
+            host=c.execute("SELECT heartbeat FROM runtime_host WHERE id=1").fetchone() if self.external else None
         state=r["state"]
-        if state == "running" and time.time() - r["heartbeat"] > 45:
-            state = "unknown"
-        if state == "queued" and self.external:
-            with self.connect() as c:
-                host = c.execute("SELECT heartbeat FROM runtime_host WHERE id=1").fetchone()
-            if not host or time.time() - host[0] > 45:
-                state = "unknown"
+        if state=="queued":
+            if barrier:r["detail"]="blocked by unresolved execution; owner reconciliation required"
+            elif self.external and (not host or time.time()-host[0]>UNKNOWN_AFTER):
+                r["detail"]="runtime host offline; queued intent preserved"
         log=self.root/(id+".log")
         output=""; end=offset; more=False
         if log.exists():
@@ -123,12 +177,15 @@ class Runtime:
                 output=redact(data.decode("utf-8",errors="replace"))
         return {"job_id":id,"state":state,"step":r["step"],"exit_code":r["exit_code"],
                 "detail":redact(r["detail"]),"output":output,"next_offset":end,"more":more,
-                "last_confirmed":r["heartbeat"],"actor":json.loads(r["spec"]).get("actor")}
+                "last_confirmed":r["heartbeat"],"actor":json.loads(r["spec"]).get("actor"),
+                "requires_reconciliation":bool(uncertainty and uncertainty[0] is None)}
     def cancel(self,id):
-        r=self.row(id)
-        if r["state"] not in TERMINAL:
-            with self.connect() as c:
-                c.execute("UPDATE jobs SET cancel=1 WHERE id=?",(id,))
+        if not ID.fullmatch(id):raise ValueError("invalid job id")
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not c.execute("SELECT 1 FROM jobs WHERE id=?",(id,)).fetchone():raise KeyError(id)
+            c.execute("UPDATE jobs SET cancel=1,state='cancelled',heartbeat=? WHERE id=? AND state='queued'",(time.time(),id))
+            c.execute("UPDATE jobs SET cancel=1 WHERE id=? AND state='running'",(id,))
         return self.status(id)
     def recent(self):
         with self.connect() as c:
@@ -167,11 +224,19 @@ def worker(root,id):
         if row["cancel"]:
             update("UPDATE jobs SET state='cancelled',heartbeat=? WHERE id=? AND state='queued'", (time.time(), id))
             return
+        def claim(sql,args):
+            with sqlite3.connect(db,timeout=15) as c:
+                c.execute("BEGIN IMMEDIATE")
+                changed=c.execute(sql,args).rowcount
+                if changed:
+                    c.execute("INSERT INTO runtime_claims(id,pid) VALUES(?,?)",(id,os.getpid()))
+                return changed
         if spec["parallel"]:
-            claimed = update("UPDATE jobs SET state='running',heartbeat=? WHERE id=? AND state='queued' AND cancel=0", (time.time(), id))
+            claimed = claim("UPDATE jobs SET state='running',heartbeat=? WHERE id=? AND state='queued' AND cancel=0 AND NOT EXISTS (SELECT 1 FROM runtime_uncertain WHERE acknowledged IS NULL)", (time.time(), id))
         else:
-            claimed = update("""UPDATE jobs SET state='running',heartbeat=?
+            claimed = claim("""UPDATE jobs SET state='running',heartbeat=?
                 WHERE id=? AND state='queued' AND cancel=0
+                AND NOT EXISTS (SELECT 1 FROM runtime_uncertain WHERE acknowledged IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM jobs AS other
                     WHERE other.id!=jobs.id AND
                     (other.state='running' OR
@@ -195,9 +260,13 @@ def worker(root,id):
         with (root/(id+".log")).open("ab",buffering=0) as f:
             for i,cmd in enumerate(spec["commands"],1):
                 if not lease_ok():state="cancelled";code=None;detail="canonical lease unavailable";break
-                if read()["cancel"]: state="cancelled"; code=None; break
+                current=read()
+                if current["state"]!="running":return
+                if current["cancel"]: state="cancelled"; code=None; break
                 if time.monotonic()>=deadline: state="timed_out"; code=None; break
-                update("UPDATE jobs SET step=?,heartbeat=? WHERE id=?",(i,time.time(),id))
+                if not update("UPDATE jobs SET step=?,heartbeat=? WHERE id=? AND state='running' AND cancel=0",(i,time.time(),id)):
+                    if read()["state"]!="running":return
+                    state="cancelled";code=None;break
                 f.write(("\n--- step %d ---\n"%i).encode())
                 kw=background_process_options() if os.name=="nt" else {"start_new_session":True}
                 p=subprocess.Popen(shell_args(spec["shell"],cmd),cwd=spec["repo"],stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT,**kw)
@@ -206,7 +275,8 @@ def worker(root,id):
                     if task_binding is not None and time.monotonic()>=next_lease_check:
                         if not lease_ok():state="cancelled";detail="canonical lease unavailable";stop_tree(p);break
                         next_lease_check=time.monotonic()+3
-                    update("UPDATE jobs SET heartbeat=? WHERE id=?",(time.time(),id))
+                    if not update("UPDATE jobs SET heartbeat=? WHERE id=? AND state='running'",(time.time(),id)):
+                        stop_tree(p);return
                     if read()["cancel"] or time.monotonic()>=deadline:
                         state="cancelled" if read()["cancel"] else "timed_out"
                         stop_tree(p); break
@@ -216,7 +286,12 @@ def worker(root,id):
                 if code!=0: state="failed"; break
     except Exception as e:
         state="unknown"; detail=str(e); code=None
-    update("UPDATE jobs SET state=?,exit_code=?,detail=?,heartbeat=? WHERE id=?",(state,code,detail,time.time(),id))
+    if state=="unknown":
+        with sqlite3.connect(db,timeout=15) as c:
+            c.execute("BEGIN IMMEDIATE")
+            Runtime._mark_unknown(c,id,detail or "worker exception without final evidence")
+    else:
+        update("UPDATE jobs SET state=?,exit_code=?,detail=?,heartbeat=? WHERE id=? AND state='running'",(state,code,detail,time.time(),id))
 
 class Gateway:
     def __init__(self,workspace,session,registry=None,trusted_runtime=False,external_runtime=True):
@@ -346,3 +421,10 @@ def serve_runtime_host(workspaces):
 
 if __name__=="__main__":
     if len(sys.argv)==4 and sys.argv[1]=="worker": worker(sys.argv[2],sys.argv[3])
+    elif len(sys.argv)==5 and sys.argv[1]=="acknowledge-uncertain":
+        # Runtime root is explicit. No project, provider or model is launched.
+        from types import SimpleNamespace
+        root=Path(sys.argv[2]).resolve()
+        if root.name!="gateway-jobs" or not (root/"jobs.sqlite").is_file():
+            raise ValueError("existing runtime root required")
+        Runtime(SimpleNamespace(data=root.parent,repo=root.parent)).acknowledge_uncertain(sys.argv[3],sys.argv[4])
