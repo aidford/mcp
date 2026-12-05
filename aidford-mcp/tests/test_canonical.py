@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from aidford_core.spaces import SpaceRegistry,Principal,NoteRef
 from aidford_core.memory import Conflict
-from aidford_projects.engine import Tracker
+from aidford_core.work import Tracker
 from aidford_mcp.canonical import Authority
 from aidford_mcp.canonical_tools import job_evidence
 def fixture(tmp_path):

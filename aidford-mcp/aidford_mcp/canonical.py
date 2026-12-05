@@ -18,20 +18,20 @@ class Authority:
         self.policy=self._load()
         self.epoch=self.policy["epoch"]
         self.digest=self._digest(self.policy)
+        self.remote=registry is None
         if registry is None:
-            from aidford_projects.remote import RemoteRegistry
+            from aidford_core.remote import RemoteRegistry
             owner=Path(self.policy["owner_connection"])
             cfg=json.loads(owner.read_text(encoding="utf8"))
             binding=json.loads(Path(self.policy["owner_binding"]).read_text(encoding="utf8"))
             self.connection_id=self._connection(cfg["endpoint"],binding["owner"])
             if self.connection_id!=self.policy["connection_id"]:raise PermissionError("Core authority endpoint or principal changed")
             expected=self.policy["server_authority"]
-            class GuardedRegistry(RemoteRegistry):
-                def call(self,operation,**q):
-                    if operation!="authority":q={**q,**expected}
-                    return super().call(operation,**q)
-            self.r=GuardedRegistry(cfg["endpoint"],cfg["owner"])
-            if self.r.call("authority")!=expected:raise PermissionError("wrong Core registry or stale authority epoch")
+            self.endpoint=cfg["endpoint"]
+            self.r=RemoteRegistry(cfg["endpoint"],cfg["owner"]).pin_authority(expected)
+            profiles=self.policy.get("work_profiles")
+            if not isinstance(profiles,dict) or set(profiles)!={"reader","actors"} or not isinstance(profiles["actors"],dict) or not isinstance(profiles["reader"],str):
+                raise PermissionError("canonical Work profiles required; no raw task fallback")
             self.p=Principal(subject=binding["owner"])
         else:
             self.r=registry;self.p=principal;self.connection_id=None
@@ -104,7 +104,17 @@ class Authority:
                 pass
         return [n for n in self.r.notes(self.p,sid) if n["ref"]["path"].startswith(prefix)]
     def tasks(self,project):
-        row=self.check(project);prefix=row["path"]+T
+        row=self.check(project)
+        if self.remote:
+            from aidford_core.work.engine import LEGACY
+            cards=self.tracker(project).cards(row["space"],row["path"])
+            result=[]
+            for c in cards:
+                props={k:v for k,v in c.items() if k not in ("space","path","version","description")}
+                props["status"]={v:k for k,v in LEGACY.items()}.get(c["status"],c["status"])
+                result.append({"path":c["path"],"title":c["title"],"properties":props,"version":c["version"]})
+            return result
+        prefix=row["path"]+T
         out=[]
         for n in self._notes(project,True):
             path=n["ref"]["path"]
@@ -155,19 +165,38 @@ class Authority:
         except FileNotFoundError:return self.r.write(self.p,ref,text,"create")
         # Core append journal is serialized by Core. Never retry uncertain writes.
         return self.r.write(self.p,ref,text,"append",n["version"])
-    def tracker(self,project):
+    def tracker(self,project,actor=None):
         self.check(project)
-        from aidford_projects.engine import Tracker
-        return Tracker(self.r,self.p)
+        from aidford_core.work import Tracker
+        if not self.remote:return Tracker(self.r,self.p)
+        from aidford_core.remote import RemoteRegistry
+        profiles=self.policy["work_profiles"]
+        path=profiles["reader"] if actor is None else profiles["actors"].get(actor)
+        if not isinstance(path,str) or not path:raise PermissionError("no approved Work identity for this executor")
+        # Profile is created by the owner/authorized administrator. Never derive
+        # privilege from a chat-supplied actor or fall back to the memory token.
+        cfg=json.loads(Path(path).read_text(encoding="utf8"))
+        if set(cfg)!={"endpoint","credential"} or cfg["endpoint"].rstrip("/")!=self.endpoint.rstrip("/"):
+            raise PermissionError("Work endpoint mismatch")
+        remote=RemoteRegistry(cfg["endpoint"],cfg["credential"]).pin_authority(self.policy["server_authority"])
+        return Tracker(remote,self.p)
     def card(self,project,path):
         ref=self.ref(project,path);t=self.tracker(project);c=t.get(ref.space_id,ref.path)
         return c
     def command(self,project,path,expected,action,data,actor,command_id):
-        ref=self.ref(project,path);t=self.tracker(project)
+        ref=self.ref(project,path);t=self.tracker(project,actor)
         if action not in {"claim","heartbeat","release","plan","checkpoint","ask","submit","comment","move","block"}:raise PermissionError("executor action")
         return t.command(ref.space_id,ref.path,expected,action,data,"bot",command_id,actor)
+    def executor_card(self,project,path,actor):
+        ref=self.ref(project,path)
+        if not self.remote:return self.card(project,path)
+        t=self.tracker(project,actor)
+        return t.r.work_call("get",ref.space_id,ref.path,expected_role="bot",expected_actor=actor)
     def job_binding(self,project,path,expected,actor):
-        c=self.card(project,path)
+        c=self.executor_card(project,path,actor)
+        ready=self.tracker(project,actor).readiness(c["space"],path)
+        if not ready["dependencies_ready"]:raise PermissionError("canonical dependency no longer accepted")
+        if ready["version"]!=c["version"]:raise Conflict("card changed during dependency check")
         if c["version"]!=expected:raise Conflict("stale card")
         lease=c.get("lease") or {}
         if c["mode"]!="bot" or c["execution"]!="running" or lease.get("actor")!=actor or lease.get("role")!="bot" or lease.get("expires",0)<=time.time():raise PermissionError("active canonical executor lease required")
@@ -185,10 +214,18 @@ def from_gateway(gateway,registry):
 def validate_worker_binding(binding,repo):
     """Recheck trusted host policy and the live lease; never read a local card replica."""
     from types import SimpleNamespace
-    path=Path(os.environ.get("LOCALAPPDATA",""))/"Aidford"/"mcp-0.3.0"/"canonical-memory-authority.json"
+    # Use exactly the owner-configured authority on every platform.
+    explicit=os.environ.get("AIDFORD_MEMORY_AUTHORITY")
+    if explicit:path=Path(explicit)
+    elif os.name=="nt" and os.environ.get("LOCALAPPDATA"):
+        path=Path(os.environ["LOCALAPPDATA"])/"Aidford"/"mcp-0.3.0"/"canonical-memory-authority.json"
+    else:raise PermissionError("canonical worker authority not configured")
     policy=json.loads(path.read_text(encoding="utf8"))
     ws={k:SimpleNamespace(repo=v["repo"]) for k,v in policy["projects"].items()}
     a=Authority(path,ws)
     if a.digest!=binding["policy_digest"] or Path(repo).resolve()!=Path(a.check(binding["project"])["repo"]).resolve():raise PermissionError("stale authority or repository")
-    c=a.card(binding["project"],binding["card_path"]);lease=c.get("lease") or {}
+    c=a.executor_card(binding["project"],binding["card_path"],binding["actor"]);lease=c.get("lease") or {}
+    ready=a.tracker(binding["project"],binding["actor"]).readiness(c["space"],c["path"])
+    if not ready["dependencies_ready"]:raise PermissionError("canonical dependency no longer accepted")
+    if ready["version"]!=c["version"]:raise Conflict("card changed during dependency check")
     if c["id"]!=binding["card_id"] or c["execution"]!="running" or lease.get("actor")!=binding["actor"] or not binding.get("lease_id") or lease.get("id")!=binding["lease_id"] or lease.get("expires",0)<=time.time():raise PermissionError("executor lease revoked or expired")

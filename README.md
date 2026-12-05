@@ -13,7 +13,7 @@ powershell -NoProfile -File .\aidford-mcp\install.ps1
 $mcp = "$env:LOCALAPPDATA\AidfordMCP\venv\Scripts\aidford-mcp.exe"
 ```
 
-For a private repository, accept the GitHub invitation before cloning.
+The installer installs the canonical Core revision from CORE_REVISION using existing Git access. Alternatively pass -CoreSource pointing to a clean checkout of that revision. No vendored Core copy is maintained.
 
 ## 2. Connect your project
 
