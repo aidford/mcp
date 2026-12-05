@@ -214,9 +214,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         """Register this chat under its explicit project using a stable per-chat identifier."""
         return gateway.register_chat(project,chat_id).model_dump()
     @mcp.tool()
-    def aidford_cards(project:str,offset:int=0,limit:int=100)->dict:
-        """List the actual project board with total and status counts independent of context budget."""
-        return gateway.cards(project,offset,limit)
+    def aidford_cards(project:str,offset:int=0,limit:int=100,detail:bool=False)->dict:
+        """Page the canonical board independently of context budget. Compact by default; get one card via aidford_card."""
+        return gateway.cards(project,offset,limit,detail)
     @mcp.tool()
     def aidford_read(project:str|None=None,paths:list[str]|None=None,start:int=1,limit:int=200)->dict:
         """Read multiple committed source files with SHA and bounded numbered line ranges."""
@@ -287,9 +287,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         rows=gateway.workspace(project).state.events(since)
         return {"events":rows,"next_since":rows[-1]["seq"] if rows else since,"possibly_more":len(rows)==100}
     @mcp.tool()
-    def aidford_finish(project:str|None=None)->dict:
-        """Inspect integrated contract evidence and cards. Does not mark tasks complete."""
-        return gateway.completion(project)
+    def aidford_finish(project:str|None=None,offset:int=0,limit:int=100)->dict:
+        """Inspect integrated evidence and compact paged cards; more/next_offset indicate remaining cards. Does not mark tasks complete."""
+        return gateway.completion(project,offset,limit)
     @mcp.tool()
     def aidford_checkpoint(run_id:str,summary:str,next_steps:list[str],job_ids:list[str],project:str|None=None,expected_revision:int|None=None,chat_id:str|None=None)->dict:
         """Persist browser-chat progress independently of conversation history. Use expected_revision=0 for a new run; subsequent writes use the returned revision. Do not store raw sensitive data."""
