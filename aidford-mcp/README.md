@@ -89,3 +89,11 @@ An owner-provided canonical-memory-authority.json binds each configured reposito
 
 Canonical remote mode requires separately administrator-provisioned Work reader and actor profiles. Existing memory credentials are not Work grants. The owner policy must provide work_profiles.reader and work_profiles.actors; missing profiles fail closed. Explicit session identity is required for mutation. Do not replace an active installation until these bindings are ready.
 \nOptional card planning: configure work_profiles.planner as {actor, profile}, pointing to a separately administrator-enrolled Core planner credential (Core server 0.4.3+). aidford_plan_card creates and edits drafts; no executor grants, no automatic approvals, no raw writes. The configured scope is enforced by Core.\n
+
+### Recover work from a canonical card
+
+Start with `aidford_context(project=...)` and the canonical card list. To recover a task in a new model or session, call `aidford_card(project=..., path=..., operation="resume")` with the exact card path. It returns the current Core card, its readiness, and the last canonical command ID. The card contains the task material, decisions, checkpoints, results, review and FSM state; it does not require a previous chat or local run ID.
+
+A trusted runtime also returns paged **local** job observations for the exact registry, epoch, project, card and policy. Previous-lease jobs are distinguishable from current-lease jobs. Unknown outcomes remain unknown. No command text or raw logs are included. An observer receives no runtime jobs. These observations are not a global execution history or acceptance evidence by themselves.
+
+Use `aidford_card(operation="receipt", command_id=...)` for a canonical receipt. If a report response was lost, retry with the same job IDs, action and command ID. A confirmed matching receipt is reconciled without a second transition. New execution still requires the authorized actor, current card version and live lease. Recovery does not claim, approve, execute or accept a task.

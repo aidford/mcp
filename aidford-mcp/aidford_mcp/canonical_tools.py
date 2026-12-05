@@ -65,6 +65,29 @@ def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False)
         return card
     return a.command(project,path,version,action,data,who,command_id)
 
+def resume_card(g,project,path,offset=0,limit=20):
+    """Read Core's current task and local observations, never acquire a lease."""
+    from aidford_core.memory import Conflict
+    if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=100:
+        raise ValueError("invalid job page")
+    a=g.authority;g.workspace(project)
+    binding=a.binding(project)
+    card=a.card(project,path)
+    if card["space"]!=binding["space"] or card["path"]!=path:
+        raise PermissionError("canonical card identity mismatch")
+    ready=a.tracker(project).readiness(card["space"],path)
+    if ready["version"]!=card["version"] or ready["id"]!=card["id"]:
+        raise Conflict("card changed during recovery; read again")
+    events=card.get("events") or []
+    last=events[-1]["id"] if events else card.get("creation_command_id")
+    jobs=None
+    if g.trusted:
+        jobs=g.runtime(project).card_jobs(
+            {**binding,"card_path":path,"card_id":card["id"],"policy_digest":a.digest},
+            card.get("lease") or {},offset,limit)
+    return {"binding":binding,"card":card,"readiness":ready,"last_command_id":last,
+            "runtime_jobs":jobs}
+
 def register(mcp,g):
     if g.authority is None:return
     @mcp.tool()
@@ -84,10 +107,11 @@ def register(mcp,g):
         else:raise ValueError("unknown memory operation")
         return {"binding":binding,"result":result}
     @mcp.tool()
-    def aidford_card(project:str,path:str,operation:str="get",chat_id:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None,command_id:str|None=None)->dict:
-        """Read, reconcile a Core command receipt, or transition the exact canonical card. Mutations require a host-bound executor identity, current version, command ID and FSM lease. chat_id is an optional identity assertion, never a grant."""
+    def aidford_card(project:str,path:str,operation:str="get",chat_id:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None,command_id:str|None=None,offset:int=0,limit:int=20)->dict:
+        """Read or resume a canonical card, reconcile a Core receipt, or transition the card. Resume is read-only and includes Core readiness and local job observations; offset/limit page local jobs. Mutations require a host-bound identity, current version, command ID and FSM lease. chat_id is an optional identity assertion, never a grant."""
         a=g.authority
         if operation=="get":return a.card(project,path)
+        if operation=="resume":return resume_card(g,project,path,offset,limit)
         if operation=="receipt":
             if not command_id:raise ValueError("command ID required")
             return a.receipt(project,path,command_id)

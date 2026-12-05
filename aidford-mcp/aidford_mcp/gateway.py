@@ -104,9 +104,8 @@ class Runtime:
                 continue
             child=self.launch(id)
             if child:children[id]=child
-    def status(self,id,offset=0,limit=12000):
-        if offset<0 or not 1<=limit<=50000: raise ValueError("invalid log range")
-        r=self.row(id)
+    def observed_state(self,r):
+        """Derive the observed state from runtime records, without reading logs."""
         state=r["state"]
         if state == "running" and time.time() - r["heartbeat"] > 45:
             state = "unknown"
@@ -115,6 +114,11 @@ class Runtime:
                 host = c.execute("SELECT heartbeat FROM runtime_host WHERE id=1").fetchone()
             if not host or time.time() - host[0] > 45:
                 state = "unknown"
+        return state
+    def status(self,id,offset=0,limit=12000):
+        if offset<0 or not 1<=limit<=50000: raise ValueError("invalid log range")
+        r=self.row(id)
+        state=self.observed_state(r)
         log=self.root/(id+".log")
         output=""; end=offset; more=False
         if log.exists():
@@ -130,6 +134,32 @@ class Runtime:
             with self.connect() as c:
                 c.execute("UPDATE jobs SET cancel=1 WHERE id=?",(id,))
         return self.status(id)
+    def card_jobs(self,binding,lease,offset=0,limit=20):
+        """Page local runtime observations for one exact canonical task, no commands/logs."""
+        if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=100:
+            raise ValueError("invalid job page")
+        matches=[];skipped=0
+        with self.connect() as c:
+            for r in c.execute("SELECT * FROM jobs ORDER BY created DESC,id DESC"):
+                saved=json.loads(r["spec"]).get("task_binding") or {}
+                if any(k not in saved or saved[k]!=v for k,v in binding.items()):
+                    continue
+                if not saved.get("lease_id") or not saved.get("actor"):
+                    continue
+                if skipped<offset:
+                    skipped+=1;continue
+                matches.append((dict(r),saved))
+                if len(matches)>limit:break
+        jobs=[]
+        live=bool(lease.get("id") and lease.get("expires",0)>time.time())
+        for r,saved in matches[:limit]:
+            jobs.append({"job_id":r["id"],"state":self.observed_state(r),"step":r["step"],
+                         "exit_code":r["exit_code"],"last_confirmed":r["heartbeat"],
+                         "actor":saved["actor"],"lease_id":saved["lease_id"],
+                         "current_lease":bool(live and saved["lease_id"]==lease["id"] and
+                                              saved["actor"]==lease.get("actor"))})
+        return {"source":"local_runtime","jobs":jobs,"next_offset":offset+len(jobs),
+                "more":len(matches)>limit}
     def recent(self):
         with self.connect() as c:
             ids=[r[0] for r in c.execute("SELECT id FROM jobs ORDER BY created DESC LIMIT 20")]
