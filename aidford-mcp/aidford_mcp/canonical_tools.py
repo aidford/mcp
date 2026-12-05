@@ -67,7 +67,6 @@ def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False)
 
 def resume_card(g,project,path,offset=0,limit=20):
     """Read Core's current task and local observations, never acquire a lease."""
-    from aidford_core.memory import Conflict
     if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=100:
         raise ValueError("invalid job page")
     a=g.authority;g.workspace(project)
@@ -75,9 +74,7 @@ def resume_card(g,project,path,offset=0,limit=20):
     card=a.card(project,path)
     if card["space"]!=binding["space"] or card["path"]!=path:
         raise PermissionError("canonical card identity mismatch")
-    ready=a.tracker(project).readiness(card["space"],path)
-    if ready["version"]!=card["version"] or ready["id"]!=card["id"]:
-        raise Conflict("card changed during recovery; read again")
+    ready=a.readiness(project,path,card["version"],card["id"])
     events=card.get("events") or []
     last=events[-1]["id"] if events else card.get("creation_command_id")
     jobs=None

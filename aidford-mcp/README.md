@@ -97,3 +97,7 @@ Start with `aidford_context(project=...)` and the canonical card list. To recove
 A trusted runtime also returns paged **local** job observations for the exact registry, epoch, project, card and policy. Previous-lease jobs are distinguishable from current-lease jobs. Unknown outcomes remain unknown. No command text or raw logs are included. An observer receives no runtime jobs. These observations are not a global execution history or acceptance evidence by themselves.
 
 Use `aidford_card(operation="receipt", command_id=...)` for a canonical receipt. If a report response was lost, retry with the same job IDs, action and command ID. A confirmed matching receipt is reconciled without a second transition. New execution still requires the authorized actor, current card version and live lease. Recovery does not claim, approve, execute or accept a task.
+
+### Discover ready work
+
+Use `aidford_cards(project=..., limit=20, include_readiness=True)` to read a page of canonical cards with Core-derived readiness. The default compact list does not make per-card readiness requests. Readiness is advisory and bound to each returned card version; retry on conflict. It preserves board order, does not acquire a lease, change priorities, approve drafts or launch work. Use the existing scoped planner for draft material (goal, scope/non-goals, dependencies, acceptance and evidence requirements in the card), the owner-approved FSM start/plan transitions for execution, and independent review for acceptance.

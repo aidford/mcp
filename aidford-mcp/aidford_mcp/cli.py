@@ -215,9 +215,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         """Register this chat under its explicit project using a stable per-chat identifier."""
         return gateway.register_chat(project,chat_id).model_dump()
     @mcp.tool()
-    def aidford_cards(project:str,offset:int=0,limit:int=100,detail:bool=False)->dict:
-        """Page the canonical board independently of context budget. Compact by default; get one card via aidford_card."""
-        return gateway.cards(project,offset,limit,detail)
+    def aidford_cards(project:str,offset:int=0,limit:int=100,detail:bool=False,include_readiness:bool=False)->dict:
+        """Page the canonical board. Optional Core readiness requires a limit <=20; advisory only, not a claim. Get one card via aidford_card."""
+        return gateway.cards(project,offset,limit,detail,include_readiness)
     @mcp.tool()
     def aidford_read(project:str|None=None,paths:list[str]|None=None,start:int=1,limit:int=200)->dict:
         """Read multiple committed source files with SHA and bounded numbered line ranges."""

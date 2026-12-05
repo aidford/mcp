@@ -284,9 +284,14 @@ class Gateway:
         return {"path":card["path"],"title":card["title"],"version":card["version"],
                 "properties":{k:props[k] for k in keys if k in props}}
 
-    def cards(self, project, offset=0, limit=100, detail=False):
+    def cards(self, project, offset=0, limit=100, detail=False, include_readiness=False):
         if offset < 0 or not 1 <= limit <= 500:
             raise ValueError("invalid page")
+        if include_readiness:
+            if self.authority is None:
+                raise PermissionError("canonical authority required for readiness")
+            if limit>20:
+                raise ValueError("readiness page limit is 20")
         workspace = self.workspace(project)
         cards = self.authority.tasks(workspace.project) if self.authority else workspace.memory.tasks(workspace.project)
         counts = {}
@@ -295,9 +300,13 @@ class Gateway:
             counts[status] = counts.get(status, 0) + 1
         page=cards[offset:offset+limit]
         end=min(len(cards),offset+limit)
+        result=page if detail else [self.card_summary(c) for c in page]
+        if include_readiness:
+            result=[{**row,"readiness":self.authority.readiness(
+                workspace.project,row["path"],row["version"],row["properties"]["id"])}
+                for row in result]
         return {"project":workspace.project,"total_cards":len(cards),"status_counts":counts,
-                "cards":page if detail else [self.card_summary(c) for c in page],
-                "next_offset":end,"more":end<len(cards)}
+                "cards":result,"next_offset":end,"more":end<len(cards)}
 
     def search_memory(self, project, query, limit=20):
         """Read the configured authority; never fall back after a Core denial."""

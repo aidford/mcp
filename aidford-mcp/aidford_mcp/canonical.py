@@ -206,6 +206,13 @@ class Authority:
     def card(self,project,path):
         ref=self.ref(project,path);t=self.tracker(project);c=t.get(ref.space_id,ref.path)
         return c
+    def readiness(self,project,path,version,card_id):
+        """Return Core readiness for exactly the observed card revision."""
+        ref=self.ref(project,path)
+        ready=self.tracker(project).readiness(ref.space_id,ref.path)
+        if ready["version"]!=version or ready["id"]!=card_id:
+            raise Conflict("card changed during readiness check; read again")
+        return ready
     def receipt(self,project,path,command_id,actor=None):
         """Read the canonical command receipt; never grant execution rights."""
         if not isinstance(command_id,str) or not 1<=len(command_id)<=128:
