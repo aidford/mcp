@@ -338,7 +338,7 @@ class Gateway:
             row=c.execute("SELECT value FROM controls WHERE key=?",("mcp-checkpoint:"+run_id,)).fetchone()
         if not row: raise KeyError(run_id)
         return {"checkpoint":json.loads(row[0]),"context":self.context(project,budget=16000)}
-    def completion(self,project=None,offset=0,limit=100):
+    def completion(self,project=None,offset=0,limit=100,detail=False):
         w=self.workspace(project)
         head=git(w.repo,"rev-parse","HEAD")
         with w.state.tx() as c:
@@ -349,7 +349,7 @@ class Gateway:
             sha=integrated.get(row["id"])
             if row["status"]!="accepted" or not sha or subprocess.run(["git","merge-base","--is-ancestor",sha,head],cwd=w.repo,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**background_process_options()).returncode:
                 pending.append({"id":row["id"],"status":row["status"],"integrated":bool(sha)})
-        page=self.cards(w.project,offset,limit)
+        page=self.cards(w.project,offset,limit,detail)
         return {**page,"head":head,"total_contracts":len(rows),"pending_contracts":pending,
                 "contracts_complete":bool(rows) and not pending,
                 "note":"Only integrated contracts are checked; cards, release and user acceptance remain separate evidence."}

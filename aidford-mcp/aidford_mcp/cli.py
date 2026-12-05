@@ -287,9 +287,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
         rows=gateway.workspace(project).state.events(since)
         return {"events":rows,"next_since":rows[-1]["seq"] if rows else since,"possibly_more":len(rows)==100}
     @mcp.tool()
-    def aidford_finish(project:str|None=None,offset:int=0,limit:int=100)->dict:
+    def aidford_finish(project:str|None=None,offset:int=0,limit:int=100,detail:bool=False)->dict:
         """Inspect integrated evidence and compact paged cards; more/next_offset indicate remaining cards. Does not mark tasks complete."""
-        return gateway.completion(project,offset,limit)
+        return gateway.completion(project,offset,limit,detail)
     @mcp.tool()
     def aidford_checkpoint(run_id:str,summary:str,next_steps:list[str],job_ids:list[str],project:str|None=None,expected_revision:int|None=None,chat_id:str|None=None)->dict:
         """Persist browser-chat progress independently of conversation history. Use expected_revision=0 for a new run; subsequent writes use the returned revision. Do not store raw sensitive data."""
