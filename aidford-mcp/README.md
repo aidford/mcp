@@ -89,3 +89,5 @@ An owner-provided canonical-memory-authority.json binds each configured reposito
 
 Canonical remote mode requires separately administrator-provisioned Work reader and actor profiles. Existing memory credentials are not Work grants. The owner policy must provide work_profiles.reader and work_profiles.actors; missing profiles fail closed. Explicit session identity is required for mutation. Do not replace an active installation until these bindings are ready.
 \nOptional card planning: configure work_profiles.planner as {actor, profile}, pointing to a separately administrator-enrolled Core planner credential (Core server 0.4.3+). aidford_plan_card creates and edits drafts; no executor grants, no automatic approvals, no raw writes. The configured scope is enforced by Core.\n
+### Command transport
+Jobs execute UTF-8 source files outside the checkout rather than interpolating source into shell arguments. Use shell=python for Python, bash for shell scripts, powershell for PowerShell, and cmd for batch syntax (including %% variables). Do not nest interpreters or manually escape JSON. Bash/Python use LF; Windows batch uses CRLF; PowerShell source carries a UTF-8 BOM.

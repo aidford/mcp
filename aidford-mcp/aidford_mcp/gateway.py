@@ -15,6 +15,7 @@ from pathlib import Path
 from aidford_core.workspace import Workspace
 from aidford_core.gates import git
 from .process import background_process_options, background_python
+from .command_transport import script_command
 
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "unknown"}
 ID = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
@@ -200,18 +201,19 @@ def worker(root,id):
                 update("UPDATE jobs SET step=?,heartbeat=? WHERE id=?",(i,time.time(),id))
                 f.write(("\n--- step %d ---\n"%i).encode())
                 kw=background_process_options() if os.name=="nt" else {"start_new_session":True}
-                p=subprocess.Popen(shell_args(spec["shell"],cmd),cwd=spec["repo"],stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT,**kw)
-                next_lease_check=time.monotonic()+3
-                while p.poll() is None:
-                    if task_binding is not None and time.monotonic()>=next_lease_check:
-                        if not lease_ok():state="cancelled";detail="canonical lease unavailable";stop_tree(p);break
-                        next_lease_check=time.monotonic()+3
-                    update("UPDATE jobs SET heartbeat=? WHERE id=?",(time.time(),id))
-                    if read()["cancel"] or time.monotonic()>=deadline:
-                        state="cancelled" if read()["cancel"] else "timed_out"
-                        stop_tree(p); break
-                    time.sleep(.25)
-                code=p.returncode
+                with script_command(spec["shell"],cmd,root) as argv:
+                    p=subprocess.Popen(argv,cwd=spec["repo"],stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT,**kw)
+                    next_lease_check=time.monotonic()+3
+                    while p.poll() is None:
+                        if task_binding is not None and time.monotonic()>=next_lease_check:
+                            if not lease_ok():state="cancelled";detail="canonical lease unavailable";stop_tree(p);break
+                            next_lease_check=time.monotonic()+3
+                        update("UPDATE jobs SET heartbeat=? WHERE id=?",(time.time(),id))
+                        if read()["cancel"] or time.monotonic()>=deadline:
+                            state="cancelled" if read()["cancel"] else "timed_out"
+                            stop_tree(p); break
+                        time.sleep(.25)
+                    code=p.returncode
                 if state!="succeeded": break
                 if code!=0: state="failed"; break
     except Exception as e:
