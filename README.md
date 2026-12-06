@@ -86,3 +86,15 @@ and cursor-based events, not inferred online presence.
 ## Browser-first gateway
 
 See [Browser ChatGPT gateway](docs/BROWSER-CHATGPT.md) for the 0.3.0 multi-project context, execution, checkpoint and resume workflow.
+
+### Repair an existing Windows tunnel launcher (optional)
+
+For an owner-configured installation that already has Run-AidfordTunnel.ps1, use:
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'Aidford\mcp-0.3.0'
+pwsh -NoProfile -File .\aidford-mcp\repair-tunnel-launcher.ps1 -InstallRoot $root -Check
+pwsh -NoProfile -File .\aidford-mcp\repair-tunnel-launcher.ps1 -InstallRoot $root
+```
+
+The optional repair validates the launcher layout, preserves the existing launch and credentials, and saves a rollback copy. It makes no changes to scheduled tasks or running processes. The next owner-scheduled launch observes the unique existing owner-bound tunnel instead of creating a duplicate. Standalone MCP installation does not require this step. Cold startup and scheduled restart must be verified separately during maintenance.
