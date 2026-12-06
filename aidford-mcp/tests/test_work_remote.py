@@ -65,7 +65,7 @@ from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
 args,q=json.loads(sys.argv[1])
 async def protocol():
-    async with stdio_client(StdioServerParameters(command=sys.executable,args=args+["--session","chat-fixture"],env=dict(os.environ))) as (read,write):
+    async with stdio_client(StdioServerParameters(command=sys.executable,args=args+["--session","chat-fixture","--provider","chatgpt"],env=dict(os.environ))) as (read,write):
         async with ClientSession(read,write) as client:
             await client.initialize()
             names={x.name for x in (await client.list_tools()).tools}
@@ -97,6 +97,87 @@ asyncio.run(protocol())
             a.job_binding("demo",c["path"],c["version"],who)
         dep=t.command(dep["space"],dep["path"],dep["version"],"move",{"status":"done"},"human","dep-restore")
         assert a.job_binding("demo",c["path"],c["version"],who)["lease_id"]==c["lease"]["id"]
+        handoff=t.create(p["space"],p["path"],"Cross-session recovery",mode="bot")
+        handoff=t.command(handoff["space"],handoff["path"],handoff["version"],
+                          "start",{},"human","handoff-start")
+        handoff_driver=tmp_path/"handoff_protocol.py"
+        handoff_driver.write_text("""import asyncio, os, sys, json
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from contextlib import asynccontextmanager
+args, task = json.loads(sys.argv[1])
+base = dict(project="demo", path=task["path"])
+
+@asynccontextmanager
+async def connection(identity, provider, role="worker"):
+    p = StdioServerParameters(command=sys.executable,
+        args=args+["--session",identity,"--provider",provider,"--role",role],
+        env=dict(os.environ))
+    async with stdio_client(p) as (read,write):
+        async with ClientSession(read,write) as client:
+            await client.initialize()
+            yield client
+
+async def call(client,name,kwargs):
+    res=await client.call_tool(name,kwargs)
+    assert not res.isError,res
+    return res.structuredContent or json.loads(res.content[0].text)
+
+async def protocol():
+    async with connection("chat-fixture","chatgpt") as client:
+        card=await call(client,"aidford_card",dict(base,operation="command",version=task["version"],
+                       action="claim",data={"ttl":300},command_id="handoff-claim"))
+        card=await call(client,"aidford_card",dict(base,operation="command",version=card["version"],
+                       action="plan",data={"criteria":["proof file exists"]},command_id="handoff-plan"))
+        job=await call(client,"aidford_run_task",dict(base,version=card["version"],
+                     job_id="handoff-real-job",shell="python",timeout=30,
+                     command="from pathlib import Path; Path('handoff-proof.txt').write_text('real execution', encoding='utf-8')"))
+        for _ in range(150):
+            job=await call(client,"aidford_status",{"project":"demo","job_id":"handoff-real-job"})
+            if job["state"] not in {"queued","running"}:break
+            await asyncio.sleep(.2)
+        assert job["state"]=="succeeded" and job["exit_code"]==0,job
+        report=dict(base,version=card["version"],job_ids=["handoff-real-job"],
+                    command_id="handoff-submit",submit=True,summary="Proof generated",
+                    next_steps=["Verify proof file independently"],references=["handoff-proof.txt"])
+        # Do not consume the result: new sessions must recover from Core, not a transcript.
+        sent=await client.call_tool("aidford_report_task",report)
+        assert not sent.isError,sent
+    async with connection("fresh-observer","claude","observer") as client:
+        current=await call(client,"aidford_card",dict(base,operation="resume"))
+        assert current["card"]["execution"]=="verification"
+        assert not current["card"].get("lease")
+        assert current["readiness"]["verifiable"] is True
+        assert current["last_command_id"]=="handoff-submit"
+        assert current["runtime_jobs"] is None
+        payload=json.loads(current["card"]["result"])
+        assert payload["summary"]=="Proof generated"
+        assert payload["next_steps"]==["Verify proof file independently"]
+        assert payload["reported_references"]==["handoff-proof.txt"]
+        assert payload["jobs"][0]["exit_code"]==0
+        assert len(current["card"]["result_versions"])==1
+        receipt=await call(client,"aidford_card",dict(base,operation="receipt",command_id="handoff-submit"))
+        assert receipt["actor"]=="chat-fixture" and receipt["action"]=="submit"
+        denied=await client.call_tool("aidford_report_task",dict(report,chat_id="chat-fixture"))
+        assert denied.isError
+    async with connection("chat-fixture","chatgpt") as client:
+        replay=await call(client,"aidford_report_task",report)
+        assert replay==current["card"]
+        wrong=await client.call_tool("aidford_report_task",dict(report,summary="changed"))
+        assert wrong.isError
+        resumed=await call(client,"aidford_card",dict(base,operation="resume"))
+        assert resumed["card"]==current["card"]
+        jobs=resumed["runtime_jobs"]["jobs"]
+        assert len(jobs)==1 and jobs[0]["job_id"]=="handoff-real-job"
+        assert jobs[0]["state"]=="succeeded" and jobs[0]["current_lease"] is False
+asyncio.run(protocol())
+""",encoding="utf8")
+        subprocess.run([os.environ.get("AIDFORD_TEST_MCP_PYTHON",sys.executable),
+                        str(handoff_driver),json.dumps([args,handoff])],
+                       env=env,check=True,timeout=120)
+        assert (repo/"handoff-proof.txt").read_text(encoding="utf8")=="real execution"
+        recovered=t.get(handoff["space"],handoff["path"])
+        assert recovered["execution"]=="verification" and len(recovered["result_versions"])==1
         # Revoking the profile's binding on Core stops new actions.
         f.write_text(json.dumps(rows[:2]))
         with pytest.raises(PermissionError):
