@@ -101,3 +101,7 @@ Use `aidford_card(operation="receipt", command_id=...)` for a canonical receipt.
 ### Discover ready work
 
 Use `aidford_cards(project=..., limit=20, include_readiness=True)` to read a page of canonical cards with Core-derived readiness. The default compact list does not make per-card readiness requests. Readiness is advisory and bound to each returned card version; retry on conflict. It preserves board order, does not acquire a lease, change priorities, approve drafts or launch work. Use the existing scoped planner for draft material (goal, scope/non-goals, dependencies, acceptance and evidence requirements in the card), the owner-approved FSM start/plan transitions for execution, and independent review for acceptance.
+
+### Record a recoverable task report
+
+Use `aidford_report_task` with actual terminal job IDs, a stable command ID, and concise `summary`, `next_steps`, and `references` when handing work to another session. The optional narrative and reported references are persisted together with observed runtime states in the existing Core checkpoint or submit transition. References supplied by a model are not independent verification; do not include secrets or raw logs. A submit still requires independent acceptance. After a lost response retry exactly the same report and command ID. The old jobs-only report remains compatible. This does not write a second journal or replace Core-owned project HANDOFF projection.

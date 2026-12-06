@@ -25,8 +25,26 @@ def bound_run(g,project,path,version,chat_id,job_id,commands,shell,timeout,paral
     if not b.get("lease_id"):raise PermissionError("fenced lease required; update Projects")
     return g.runtime(project).start(job_id,commands,shell,timeout,parallel,actor=who,task_binding=b)
 
-def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False):
+def report_material(summary=None,next_steps=None,references=None):
+    """Bound model-reported material separately from observed runtime evidence."""
+    from .gateway import redact
+    out={}
+    if summary is not None:
+        if not isinstance(summary,str) or not summary.strip() or len(summary)>4000:
+            raise ValueError("report summary must be nonempty and at most 4000 characters")
+        out["summary"]=redact(summary)
+    for name,items in (("next_steps",next_steps),("reported_references",references)):
+        if items is None:continue
+        if not isinstance(items,list) or len(items)>20 or any(
+            not isinstance(item,str) or not item.strip() or len(item)>500 for item in items):
+            raise ValueError("report lists require up to 20 nonempty strings of at most 500 characters")
+        out[name]=[redact(item) for item in items]
+    return out
+
+def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False,
+                 summary=None,next_steps=None,references=None):
     a=g.authority;who=actor(g,project,chat_id)
+    material=report_material(summary,next_steps,references)
     if not job_ids or len(job_ids)>30:raise ValueError("provide real job IDs")
     action="submit" if submit else "checkpoint"
     # A lost response can leave a successful submit with no live lease.
@@ -53,7 +71,7 @@ def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False)
             raise ValueError("job outcome not confirmed")
         rows.append({"job_id":id,"state":status["state"],"exit_code":status["exit_code"],"last_confirmed":status["last_confirmed"]})
     if submit and any(r["state"]!="succeeded" or r["exit_code"]!=0 for r in rows):raise ValueError("unsuccessful job cannot submit success")
-    text=json.dumps({"kind":"mcp-job-evidence","jobs":rows},ensure_ascii=False,sort_keys=True)
+    text=json.dumps({"kind":"mcp-job-evidence","jobs":rows,**material},ensure_ascii=False,sort_keys=True)
     data={"result" if submit else "text":text}
     if receipt is not None:
         # Core's receipt signature binds exact action, payload, role and actor.
@@ -126,6 +144,6 @@ def register(mcp,g):
         """Execute an owner-authorized job explicitly bound to the canonical card and live executor lease."""
         return bound_run(g,project,path,version,chat_id,job_id,[command],shell,timeout,parallel)
     @mcp.tool()
-    def aidford_report_task(project:str,path:str,version:str,job_ids:list[str],command_id:str,submit:bool=False,chat_id:str|None=None)->dict:
-        """Record observed terminal job results on the same canonical card. Reuse the exact command ID and job IDs after response loss; a matching Core receipt is reconciled without another transition. Submit requires successful exit codes and independent acceptance."""
-        return job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit)
+    def aidford_report_task(project:str,path:str,version:str,job_ids:list[str],command_id:str,submit:bool=False,chat_id:str|None=None,summary:str|None=None,next_steps:list[str]|None=None,references:list[str]|None=None)->dict:
+        """Record observed terminal jobs and optional concise recovery material in one canonical card transition. Summary, next steps and references are model-reported, not independently verified. Never include secrets or raw logs. Retry the same command ID and exact report after response loss. Submit requires successful exit codes and independent acceptance."""
+        return job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit,summary,next_steps,references)
