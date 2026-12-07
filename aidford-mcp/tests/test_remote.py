@@ -67,12 +67,50 @@ def test_remote_tools_over_oauth(tmp_path):
     assert out["aidford_memory"][3].isError
 
 
+def test_devices_are_opt_in_and_audited_with_the_chat(tmp_path, monkeypatch):
+    """MCP-113 on the real remote server: Core tools plus the owner's attached laptop."""
+    import asyncio
+    from aidford_mcp import device_relay
+    from test_device_relay import Attached, enrolled
+    monkeypatch.setattr(device_relay, "POLL_WAIT", 1.0)
+    monkeypatch.setenv("AIDFORD_DEVICE_WORKDIR", str(tmp_path))
+    r, p, t, pr, card, policy = core(tmp_path)
+    a = Authority.for_core(policy, r, p)
+    plain = build_server(a, "remote-bot", "http://127.0.0.1:9", tmp_path / "plain", identity(), RedirectPolicy([CALLBACK]))
+    assert not {x.name for x in asyncio.run(plain.list_tools())} & device_relay.TOOLS and not hasattr(plain, "devices")
+
+    def build(url):
+        return build_server(a, "remote-bot", url, tmp_path / "state", identity(), RedirectPolicy([CALLBACK]), devices=True)
+
+    async def session(s):
+        await s.call_tool("aidford_session", {"project": "Demo", "chat_id": "phone-chat-1"})
+        for _ in range(100):
+            status = json.loads((await s.call_tool("laptop_status", {})).content[0].text)
+            if status["devices"][0]["attached"]:
+                break
+            await asyncio.sleep(.1)
+        names = {x.name for x in (await s.list_tools()).tools}
+        return names, await s.call_tool("laptop_list_dir", {})
+
+    with Running(build) as srv:
+        device = enrolled(srv, tmp_path)
+        with Attached(device):
+            names, listed = connect(srv.url, Browser(), Memory(), session)
+    assert device_relay.TOOLS <= names and "aidford_memory" in names
+    assert not listed.isError and json.loads(listed.content[0].text)["path"] == str(tmp_path)
+    row = srv.mcp.devices.store.audit_rows()[0]
+    assert row["chat"] == "phone-chat-1" and row["tool"] == "list_dir" and row["state"] == "succeeded"
+
+
 def test_config_requires_https_origin_and_access(tmp_path):
     env = {"AIDFORD_MCP_POLICY": "p.json", "AIDFORD_MCP_STATE": "s", "AIDFORD_MCP_PUBLIC_URL": "https://mcp.example.invalid",
            "AIDFORD_MCP_ACCESS_TEAM": "https://t.cloudflareaccess.com", "AIDFORD_MCP_ACCESS_AUD": "aud",
            "AIDFORD_MCP_OWNER_EMAILS": "owner@example.invalid"}
     c = RemoteConfig(env)
-    assert c.resource == "https://mcp.example.invalid/mcp" and c.port == 18531 and c.actor is None
+    assert c.resource == "https://mcp.example.invalid/mcp" and c.port == 18531 and c.actor is None and not c.devices
+    assert RemoteConfig({**env, "AIDFORD_MCP_DEVICES": "on"}).devices and not RemoteConfig({**env, "AIDFORD_MCP_DEVICES": "off"}).devices
+    with pytest.raises(ValueError):
+        RemoteConfig({**env, "AIDFORD_MCP_DEVICES": "yes please"})
     for key, value in [("AIDFORD_MCP_PUBLIC_URL", "http://mcp.example.invalid"), ("AIDFORD_MCP_PUBLIC_URL", "https://mcp.example.invalid/mcp"),
                        ("AIDFORD_MCP_ACCESS_AUD", ""), ("AIDFORD_MCP_PORT", "80")]:
         with pytest.raises(ValueError):

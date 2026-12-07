@@ -520,8 +520,11 @@ def consent_page(pending, error: str | None = None) -> str:
             f"<button name=decision value=approve>Approve</button><button name=decision value=deny>Deny</button></form>")
 
 
-def consent_endpoint(provider: OwnerOAuthProvider, identity: AccessIdentity):
-    """The only owner-facing page. Put a Cloudflare Access application on exactly this path."""
+def consent_endpoint(provider: OwnerOAuthProvider, identity: AccessIdentity, device_consent=None):
+    """The only owner-facing page. Put a Cloudflare Access application on exactly this path.
+
+    With ?device=<id> it approves a device enrollment instead (device_relay.py), after the same owner check.
+    """
     from starlette.responses import HTMLResponse, RedirectResponse
     headers = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"}
@@ -530,6 +533,8 @@ def consent_endpoint(provider: OwnerOAuthProvider, identity: AccessIdentity):
     async def consent(request):
         if not await anyio.to_thread.run_sync(identity.owner, request.headers):
             return HTMLResponse(consent_page(None, "Owner sign-in through Cloudflare Access is required."), 403, headers)
+        if device_consent is not None and "device" in request.query_params:
+            return await device_consent(request)
         if request.method == "GET":
             pending = await anyio.to_thread.run_sync(provider.pending, request.query_params.get("request", ""))
             if pending is None:
@@ -588,11 +593,13 @@ def limit_oauth_bodies(app, limit=MAX_OAUTH_BODY):
     return wrapped
 
 
-def owner_server(name: str, instructions: str, public_url: str, state_dir, identity: AccessIdentity, redirects=None):
+def owner_server(name: str, instructions: str, public_url: str, state_dir, identity: AccessIdentity, redirects=None,
+                 device_consent=None):
     """FastMCP protected by this authorization server, at <public_url>/mcp.
 
     Also serves the consent page, RFC 9728 metadata at the bare well-known path
-    (some clients probe it first) and an unauthenticated /health.
+    (some clients probe it first) and an unauthenticated /health. device_consent
+    handles device enrollment approvals on the consent path (device_relay.py).
     """
     from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
     from mcp.server.fastmcp import FastMCP
@@ -621,7 +628,7 @@ def owner_server(name: str, instructions: str, public_url: str, state_dir, ident
     async def health(request):
         return JSONResponse({"status": "ok"})
 
-    mcp.custom_route(CONSENT_PATH, methods=["GET", "POST"])(consent_endpoint(provider, identity))
+    mcp.custom_route(CONSENT_PATH, methods=["GET", "POST"])(consent_endpoint(provider, identity, device_consent))
     mcp.oauth = provider
     # Every caller builds the ASGI app through this method; wrap it once here.
     plain_app = mcp.streamable_http_app

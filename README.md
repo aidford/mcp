@@ -82,7 +82,9 @@ The listener is loopback-only; this is not a public OAuth endpoint. For remote
 ChatGPT use a supported secure tunnel with its own authorization and stdio.
 To reach project memory and cards from Claude or ChatGPT without the laptop,
 run the Core-only remote mode with OAuth on the Core host: see
-[Remote owner MCP](docs/REMOTE.md).
+[Remote owner MCP](docs/REMOTE.md). To let the owner's connectors run a command
+on the laptop through that remote MCP, attach the laptop as a device, with no
+inbound port: see [Owner devices](docs/DEVICE.md).
 session_ping, session_registry and session_events expose confirmed activity
 and cursor-based events, not inferred online presence.
 

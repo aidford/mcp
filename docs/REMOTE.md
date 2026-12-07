@@ -12,7 +12,7 @@ Claude / ChatGPT servers
   -> Core loopback API                 notes (memory) and Work (cards)
 ```
 
-Remote mode exposes Core tools only: projects, notes, handoffs, cards and draft planning. There is no repository, shell, job runtime or browser on the server, so a leaked token can at most read and write the owner's notes and act on cards through the identities Core grants to this service.
+Remote mode exposes Core tools only: projects, notes, handoffs, cards and draft planning. There is no repository, shell, job runtime or browser on the server, so a leaked token can at most read and write the owner's notes and act on cards through the identities Core grants to this service. The one opt-in exception is `AIDFORD_MCP_DEVICES=on`: the owner's own enrolled devices attach over an outbound long-poll and serve `laptop_*` tools to the owner's connections; see [Owner devices](DEVICE.md) for what that adds to a leaked token.
 
 Start it with `aidford-mcp remote serve`. It is configured entirely by environment variables, so the service unit holds no secret:
 
@@ -27,8 +27,9 @@ Start it with `aidford-mcp remote serve`. It is configured entirely by environme
 | `AIDFORD_MCP_ACCESS_AUD` | audience tag of the Access application on the consent path |
 | `AIDFORD_MCP_OWNER_EMAILS` | comma-separated e-mail(s) allowed to approve connections |
 | `AIDFORD_MCP_OAUTH_REDIRECTS` | optional override of the redirect allowlist |
+| `AIDFORD_MCP_DEVICES` | `on` to let the owner's enrolled devices attach (MCP-113, [Owner devices](DEVICE.md)); default off |
 
-`aidford-mcp remote check` validates the policy, the Core authority pin, the Work profiles and the Access certificate endpoint and prints a report without secrets. `remote grants` lists approved connections; `remote revoke <grant|all>` ends them.
+`aidford-mcp remote check` validates the policy, the Core authority pin, the Work profiles and the Access certificate endpoint and prints a report without secrets. `remote grants` lists approved connections; `remote revoke <grant|all>` ends them. `remote devices`, `remote device-revoke <id|name|all>` and `remote device-audit [rows]` do the same for devices.
 
 ### Work identities
 
