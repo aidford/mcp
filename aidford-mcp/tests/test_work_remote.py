@@ -69,7 +69,7 @@ async def protocol():
         async with ClientSession(read,write) as client:
             await client.initialize()
             names={x.name for x in (await client.list_tools()).tools}
-            assert {"aidford_cards","aidford_card","aidford_run_task","aidford_report_task"}<=names
+            assert {"aidford_cards","aidford_card","aidford_run_task","aidford_report_task","aidford_brief","aidford_changes","aidford_check"}<=names
             listing=await client.call_tool("aidford_cards",{"project":"demo","limit":1})
             assert not listing.isError,listing
             data=listing.structuredContent or json.loads(listing.content[0].text)
