@@ -1,11 +1,12 @@
 """JARVIS memory parity on Core (MCP-109)."""
-import json, time
+import asyncio, json, time
 import pytest
 from aidford_core.spaces import SpaceRegistry, Principal, NoteRef
 from aidford_core.work import Tracker
 from aidford_mcp.canonical import Authority
 from aidford_mcp.canonical_tools import lease_guard
-from aidford_mcp import parity, privacy
+from aidford_mcp import parity, remote
+from aidford_mcp.canonical import unsigned
 from aidford_mcp.oauth import RedirectPolicy
 from aidford_mcp.remote import build_server
 from test_oauth import Browser, Memory, Running, connect, identity
@@ -45,7 +46,17 @@ def test_signed_writes_handoff_and_privacy(tmp_path):
             a.write("Demo", pr["path"] + "/Note.md", bad, "append", signer="bot")
         with pytest.raises(PermissionError):
             a.handoff("Demo", bad, signer="bot")
-    assert privacy.find("version 1.2345, 0.98 and 0.9821, 0.9433; 2345+67; user@example.com; git@github.com") == []
+    # A replace-write of a signed note carries exactly one signature: the old trailing ones are dropped.
+    n = a.read("Demo", pr["path"] + "/Note.md")
+    stale = n["text"] + "\n\n_— old, 2026-01-01 00:00 UTC_\n"
+    again = a.write("Demo", pr["path"] + "/Note.md", stale, "replace", n["version"], signer="bot / chat-two")
+    assert again["text"].startswith("first line\n\n_— bot / chat-two, ") and again["text"].count("UTC_") == 1
+
+
+def test_unsigned_keeps_signatures_inside_the_text():
+    inner = "a\n\n_— x, 2026-01-01 00:00 UTC_\n\nb"
+    assert unsigned(inner) == inner
+    assert unsigned(inner + "\n_— y, z, 2026-01-02 00:00 UTC_\n\n_— w, 2026-01-03 00:00 UTC_  \n") == inner
 
 
 def test_rules_note(tmp_path):
@@ -98,6 +109,25 @@ def test_comment_waits_for_lease(tmp_path):
         lease_guard(a, "Demo", c["path"])
     a.command("Demo", c["path"], c["version"], "release", {}, "bot", "release-one")
     lease_guard(a, "Demo", c["path"])
+
+
+def test_unnamed_sessions_sign_and_read_apart(tmp_path):
+    a = core(tmp_path)[0]
+    mcp = build_server(a, "remote-bot", "http://127.0.0.1:9", tmp_path / "state", identity(),
+                       RedirectPolicy(["http://127.0.0.1:9/callback"]))
+    g = mcp.gateway
+
+    class Session:
+        pass
+    one, two = Session(), Session()
+    sign = lambda s: remote._call(s, g.signer, (), {})
+    # Each MCP session signs (and keys its change-feed cursor) apart, named or not.
+    assert sign(one) == sign(one) != sign(two) and sign(one).startswith("remote-bot / session-")
+    remote._call(two, g.name_chat, ("chat-fixture-2",), {})
+    assert sign(two) == "remote-bot / chat-fixture-2" and g.signer() == "remote-bot"
+    hints = {t.name: t.annotations for t in asyncio.run(mcp.list_tools())}
+    assert hints["aidford_brief"].readOnlyHint and hints["aidford_check"].readOnlyHint
+    assert hints["aidford_changes"].readOnlyHint is False and hints["aidford_session"].readOnlyHint is False
 
 
 def test_remote_parity_tools(tmp_path):

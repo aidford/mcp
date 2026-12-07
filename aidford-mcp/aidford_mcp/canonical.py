@@ -158,7 +158,7 @@ class Authority:
         if signer is not None:
             from .privacy import guard
             guard(text,path)
-            text=text.rstrip("\n")+"\n\n"+signature(signer)
+            text=unsigned(text).rstrip("\n")+"\n\n"+signature(signer)
         journal=ref.path.rsplit("/",1)[1].casefold() in {"\u0440\u0435\u0448\u0435\u043d\u0438\u044f.md","handoff.md"}
         if journal and mode=="replace":raise PermissionError("use journal append")
         if mode=="append" and journal:
@@ -288,6 +288,15 @@ class Authority:
 
 def stamp():
     return time.strftime("%Y-%m-%d %H:%M UTC",time.gmtime())
+
+_SIGNED=re.compile(r"(?:\A|\n)[ \t]*_\u2014 [^\n]*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC_\s*\Z")
+
+def unsigned(text):
+    """Text without its trailing signature lines, so a replace-write ends with exactly one."""
+    while True:
+        cut=_SIGNED.sub("",text)
+        if cut==text:return text
+        text=cut
 
 def signature(signer):
     return "_— "+signer+", "+stamp()+"_"

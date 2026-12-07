@@ -25,6 +25,8 @@ class Cursors:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=10)) as c, c:
             c.execute("CREATE TABLE IF NOT EXISTS cursors(key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+        from .oauth import private_file
+        private_file(self.path)
 
     def get(self, key):
         with closing(sqlite3.connect(self.path, timeout=10)) as c:
@@ -132,6 +134,8 @@ def register(mcp, g, cursors):
         return
     from mcp.types import ToolAnnotations
     reads = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    # The feed moves this signer's cursor: not read-only, not idempotent, never destructive.
+    advances = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 
     @mcp.tool(annotations=reads)
     def aidford_brief(project: str) -> dict:
@@ -139,7 +143,7 @@ def register(mcp, g, cursors):
         by column, the last handoff entry and how many changes are pending for this signer."""
         return brief(g, cursors, project)
 
-    @mcp.tool(annotations=reads)
+    @mcp.tool(annotations=advances)
     def aidford_changes(project: str, since: int | None = None) -> dict:
         """What changed in the project's notes and cards since this signer's last call (or since the given cursor).
         The first call starts the feed. Events name path, time and Core principal; read the notes for content."""
