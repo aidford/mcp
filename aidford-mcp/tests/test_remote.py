@@ -176,7 +176,7 @@ def test_check_against_core_service(tmp_path, monkeypatch):
 
 
 def test_owner_key_reads_acts_and_plans(tmp_path, monkeypatch):
-    """One human owner Work key serves reader, actor and planner (MCP-111), held to the owner surface."""
+    """One human owner Work key serves reader, actor and planner (MCP-111) with the owner's whole surface (MCP-114)."""
     import hashlib, socket, threading, time
     import uvicorn
     from aidford_core.remote import RemoteRegistry
@@ -232,27 +232,31 @@ def test_owner_key_reads_acts_and_plans(tmp_path, monkeypatch):
         assert note["comments"][-1]["role"] == "human" and note["comments"][-1]["actor"] == "owner-web"
         note = a.command("Demo", note["path"], note["version"], "move", {"status": "done"}, who, "owner-move")
         assert note["status"] == "done"
-        # Owner decisions, executor leases and destructive changes stay in Projects.
-        for card, action in [(idle, "start"), (note, "trash"), (ready, "claim"), (ready, "answer")]:
-            with pytest.raises(PermissionError, match="stays with the owner"):
-                a.command("Demo", card["path"], card["version"], action, {}, who, "denied-" + action)
-        # A human key needs no lease, so it waits for a running executor's.
+        # MCP-114: the owner's key takes the owner's decisions too, and Core decides each one.
+        started = a.command("Demo", idle["path"], idle["version"], "start", {}, who, "owner-start")
+        assert started["execution"] == "shaping"
+        archived = a.command("Demo", note["path"], note["version"], "move", {"status": "archive"}, who, "owner-archive")
+        assert a.command("Demo", archived["path"], archived["version"], "trash", {}, who, "owner-trash")["trashed_at"]
+        with pytest.raises(ValueError):  # Core: claim is an executor's action
+            a.command("Demo", ready["path"], ready["version"], "claim", {"ttl": 60}, who, "owner-claim")
+        # A human key needs no lease, so it waits for a running executor's, but may stop that executor.
         with pytest.raises(PermissionError, match="leased by worker"):
             a.command("Demo", leased["path"], leased["version"], "comment", {"text": "x"}, who, "leased-comment")
         with pytest.raises(PermissionError, match="leased by worker"):
             a.planning_call("Demo", "command", "leased-plan", leased["path"], leased["version"], "comment", {"text": "x"})
+        paused = a.command("Demo", leased["path"], leased["version"], "pause", {}, who, "owner-pause")
+        assert paused["execution"] == "paused" and not paused.get("lease")
         with pytest.raises(PermissionError, match="bot executor"):
             a.executor_card("Demo", ready["path"], who)
-        # Planning with the owner key keeps the planner's rules.
+        # Planning with the owner key: any column and any action; Core still applies the card rules.
         draft = a.planning_call("Demo", "create", "draft", data={"title": "Draft", "mode": "bot"})
         assert draft["title"] == "Draft" and draft["execution"] == "idle" and not draft.get("done")
-        with pytest.raises(PermissionError, match="drafts only"):
-            a.planning_call("Demo", "create", "queued", data={"title": "Queued", "status": "done"})
-        with pytest.raises(PermissionError):
-            a.planning_call("Demo", "command", "start-draft", draft["path"], draft["version"], "start", {})
+        done = a.planning_call("Demo", "create", "done", data={"title": "Done", "status": "done"})
+        assert done["status"] == "done"
+        assert a.planning_call("Demo", "command", "start-draft", draft["path"], draft["version"], "start", {})["execution"] == "shaping"
         planned = a.planning_call("Demo", "command", "plan", ready["path"], ready["version"], "plan", {"criteria": ["tests pass"]})
         assert planned["execution"] == "running" and planned["criteria"] == ["tests pass"]
-        with pytest.raises(PermissionError, match="draft"):
+        with pytest.raises(ValueError):  # Core: a running card's material is not edited
             a.planning_call("Demo", "command", "late-edit", planned["path"], planned["version"], "edit", {"title": "Late"})
         # Only bot and human roles are accepted for actors; the policy is checked at load.
         cfg["work_profiles"]["actors"]["owner-web"]["role"] = "verifier"

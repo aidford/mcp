@@ -95,8 +95,10 @@ def brief(g, cursors, project):
     a = g.authority
     row = a.check(project)
     name = row["path"].rsplit("/", 1)[1]
+    # MCP-114: a project found in Core's Work may keep its notes in a space this server's memory key does not reach.
+    reachable = getattr(a, "notes_reachable", lambda project: True)(project)
     notes = {}
-    for leaf, limit in ((name + ".md", 2000), ("Состояние.md", 8000)):
+    for leaf, limit in ((name + ".md", 2000), ("Состояние.md", 8000)) if reachable else ():
         try:
             notes[leaf] = _cut(a.read(project, row["path"] + "/" + leaf)["text"], limit)
         except FileNotFoundError:
@@ -104,13 +106,20 @@ def brief(g, cursors, project):
     who = signer(g)
     key = who + "|" + project
     pending = None
-    if cursors.get(key) is not None:
+    if reachable and cursors.get(key) is not None:
         page = feed(a, cursors, key, project, advance=False)
         pending = {"since": cursors.get(key), "count": len(page["events"]), "possibly_more": page["possibly_more"]}
-    return {"project": project, "binding": a.binding(project), "signer": who, "rules": a.rules(), "notes": notes,
-            "board": board(a.tasks(project)), "last_handoff": a.last_handoff(project), "changes": pending,
-            "next": "Follow the rules note. Name this chat with aidford_session, read with aidford_memory, act on cards "
-                    "with aidford_card or aidford_plan_card, and finish with aidford_memory operation=handoff."}
+    out = {"project": project, "binding": a.binding(project), "signer": who, "rules": a.rules(), "notes": notes,
+           "board": board(a.tasks(project)), "last_handoff": a.last_handoff(project) if reachable else None,
+           "changes": pending,
+           "next": "Follow the rules note. Name this chat with aidford_session, read with aidford_memory, act on cards "
+                   "with aidford_card or aidford_plan_card, and finish with aidford_memory operation=handoff."}
+    if not reachable:
+        from .canonical import NOTES_ELSEWHERE
+        out["notes_unreachable"] = NOTES_ELSEWHERE
+        out["next"] = ("Follow the rules note. This project has cards only here: act on them with aidford_card or "
+                       "aidford_plan_card, and leave the handoff in a comment on the card you worked on.")
+    return out
 
 
 def check(a, project, prefix=None):
