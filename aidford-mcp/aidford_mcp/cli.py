@@ -330,10 +330,13 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
 
 def args_parser():
     p=argparse.ArgumentParser(prog="aidford-mcp")
-    p.add_argument("--repo",required=True)
-    p.add_argument("--project",required=True)
-    p.add_argument("--data",required=True)
+    p.add_argument("--repo",help="required except for remote")
+    p.add_argument("--project",help="required except for remote")
+    p.add_argument("--data",help="required except for remote")
     sub=p.add_subparsers(dest="command",required=True)
+    remote=sub.add_parser("remote",help="Owner-only remote MCP over Core: Streamable HTTP with OAuth, no repository or shell; configured by AIDFORD_MCP_* environment")
+    remote.add_argument("action",choices=["serve","check","grants","revoke"])
+    remote.add_argument("grant",nargs="?",help="grant ID or 'all' (revoke)")
     sub.add_parser("init")
     serve=sub.add_parser("serve")
     serve.add_argument("--session",default=None)
@@ -362,7 +365,12 @@ def args_parser():
     return p
 
 def main(argv=None):
-    a=args_parser().parse_args(argv)
+    parser=args_parser()
+    a=parser.parse_args(argv)
+    if a.command=="remote":
+        from .remote import main as remote_main
+        sys.exit(remote_main(a.action,a.grant))
+    if not (a.repo and a.project and a.data):parser.error("--repo, --project and --data are required")
     w=Workspace(a.repo,a.project,a.data)
     if a.command=="runtime-host":
         from .gateway import Gateway,serve_runtime_host

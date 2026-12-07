@@ -6,7 +6,7 @@ name = "aidford-mcp"
 version = "0.3.0"
 description = "Standalone project-scoped MCP development tools"
 requires-python = ">=3.11"
-dependencies = ["aidford-core==0.4.8", "mcp>=1.12,<2"]
+dependencies = ["aidford-core==0.4.8", "mcp>=1.30,<2"]
 [project.optional-dependencies]
 browser = ["playwright>=1.49,<2"]
 [project.scripts]

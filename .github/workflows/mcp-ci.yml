@@ -1,0 +1,92 @@
+name: MCP CI
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  # The aidford-core pin (pyproject: aidford-core==0.4.8) is this exact commit
+  # of the private aidford/core, the same commit as CORE_REVISION. The full job
+  # fails if the two drift apart, so a Core bump updates both.
+  CORE_REVISION: 8c407e1ba724151e19929ff2d8973daa8e6d7a19
+jobs:
+  # Needs no secret and no Core: the OAuth authorization server, the owner
+  # consent page and the full MCP OAuth flow with the SDK client.
+  auth:
+    name: Remote authorization
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout committed source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install the MCP SDK and this package without Core
+        run: |
+          python -m pip install "mcp>=1.30,<2" "pytest>=8,<10" "httpx>=0.28,<1"
+          python -m pip install --no-deps -e ./aidford-mcp
+      - name: Run authorization tests
+        working-directory: aidford-mcp
+        run: python -m pytest -q -p no:cacheprovider -rfE tests/test_oauth.py
+
+  # The full suite needs the pinned private Core. This repository is public:
+  # the private source is checked out and used inside this one job and never
+  # uploaded as an artifact. Without a CORE_DEPLOY_KEY secret the job reports
+  # a warning instead of running.
+  full:
+    name: Full suite (pinned Core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_CORE_KEY: ${{ secrets.CORE_DEPLOY_KEY != '' }}
+    steps:
+      - name: Core key availability
+        if: env.HAS_CORE_KEY != 'true'
+        run: echo "::warning title=Full suite skipped::CORE_DEPLOY_KEY is not configured for this repository, so the Core-dependent tests did not run."
+      - name: Checkout committed source
+        if: env.HAS_CORE_KEY == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: mcp
+      - name: Core pin matches CORE_REVISION
+        if: env.HAS_CORE_KEY == 'true'
+        run: |
+          pinned="$(tr -d '[:space:]' < mcp/CORE_REVISION)"
+          if [ "$pinned" != "$CORE_REVISION" ]; then
+            echo "::error title=Core pin drift::CORE_REVISION is $pinned but mcp-ci.yml checks out $CORE_REVISION; update both together."
+            exit 1
+          fi
+      - name: Checkout pinned Aidford Core
+        if: env.HAS_CORE_KEY == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: aidford/core
+          ref: ${{ env.CORE_REVISION }}
+          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: core
+      - name: Python 3.13
+        if: env.HAS_CORE_KEY == 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install Core and MCP
+        if: env.HAS_CORE_KEY == 'true'
+        run: python -m pip install -c core/.github/core-ci-constraints.txt './core[test,service]' ./mcp/aidford-mcp
+      - name: Run all tests
+        if: env.HAS_CORE_KEY == 'true'
+        working-directory: mcp/aidford-mcp
+        run: |
+          set -o pipefail
+          python -m pytest -q -p no:cacheprovider -rfE tests 2>&1 | tee "$RUNNER_TEMP/pytest.log" || {
+            grep -oE '^(FAILED|ERROR) [^ ]+' "$RUNNER_TEMP/pytest.log" | head -n 10 | sed -E 's/^(FAILED|ERROR) /::error title=Failed test::/'
+            exit 1
+          }

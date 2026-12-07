@@ -1,0 +1,73 @@
+# Remote owner MCP (MCP-108)
+
+Aidford MCP normally runs on the owner's laptop over stdio. Remote mode runs it on the Core host instead, so Claude (web, desktop and phone apps) and ChatGPT can use the owner's project memory and cards while the laptop is off.
+
+## Shape
+
+```
+Claude / ChatGPT servers
+  -> https://<mcp-host>/mcp            public hostname on Cloudflare
+  -> Cloudflare tunnel connector       on the Core host
+  -> 127.0.0.1:<port>                  aidford-mcp remote serve (loopback only)
+  -> Core loopback API                 notes (memory) and Work (cards)
+```
+
+Remote mode exposes Core tools only: projects, notes, handoffs, cards and draft planning. There is no repository, shell, job runtime or browser on the server, so a leaked token can at most read and write the owner's notes and act on cards through the identities Core grants to this service.
+
+Start it with `aidford-mcp remote serve`. It is configured entirely by environment variables, so the service unit holds no secret:
+
+| Variable | Meaning |
+|---|---|
+| `AIDFORD_MCP_POLICY` | Core-only authority policy: the canonical policy format with projects as `{space, path}` (no `repo`), plus `owner_connection`, `owner_binding`, `connection_id`, `server_authority` and `work_profiles` as in laptop canonical mode |
+| `AIDFORD_MCP_ACTOR` | Work actor of this service, a key of `work_profiles.actors` (optional; without it card leases fail closed) |
+| `AIDFORD_MCP_PUBLIC_URL` | `https://<mcp-host>`; the MCP endpoint is this plus `/mcp` |
+| `AIDFORD_MCP_PORT` | loopback port, default 18531 |
+| `AIDFORD_MCP_STATE` | directory for the OAuth database (`oauth.sqlite`) |
+| `AIDFORD_MCP_ACCESS_TEAM` | `https://<team>.cloudflareaccess.com` |
+| `AIDFORD_MCP_ACCESS_AUD` | audience tag of the Access application on the consent path |
+| `AIDFORD_MCP_OWNER_EMAILS` | comma-separated e-mail(s) allowed to approve connections |
+| `AIDFORD_MCP_OAUTH_REDIRECTS` | optional override of the redirect allowlist |
+
+`aidford-mcp remote check` validates the policy, the Core authority pin, the Work profiles and the Access certificate endpoint and prints a report without secrets. `remote grants` lists approved connections; `remote revoke <grant|all>` ends them.
+
+## Authorization
+
+What the two clients accept (December 2026):
+
+| | Claude custom connector | ChatGPT custom MCP |
+|---|---|---|
+| OAuth with dynamic client registration (RFC 7591) | yes | yes |
+| Client ID metadata documents | yes | yes, preferred |
+| PKCE S256, advertised in metadata | required | required |
+| Discovery | 401 with `resource_metadata`, RFC 9728, then RFC 8414 | same |
+| `resource` parameter (RFC 8707) | sent | sent; token must be bound to it |
+| Static bearer or API key header | yes | **no** |
+| Redirect URI | `https://claude.ai/api/mcp/auth_callback` (`claude.com` later) | `https://chatgpt.com/connector/oauth/<id>`, or `.../connector_platform_oauth_redirect` with RFC 9207 |
+
+The common denominator is OAuth 2.1 per the MCP authorization spec, with dynamic registration.
+
+**Decision: the authorization server lives inside the MCP service; Cloudflare Access only proves the owner on the consent page.**
+
+- The MCP Python SDK already implements every protocol endpoint (metadata, registration, authorize, token, refresh, revocation, bearer checks with resource binding). The service adds storage, a redirect allowlist and the consent decision (`oauth.py`). The whole flow is tested end to end with the SDK's own OAuth client.
+- Cloudflare Access Managed OAuth could be the authorization server instead, but neither Anthropic, OpenAI nor Cloudflare documents it with these two clients, it replaces the server's own 401 discovery response, it is configured only in the dashboard and cannot be tested here. If it misbehaves with one client, nothing in this repository can fix it.
+- A static bearer token would be simplest, but ChatGPT does not support it.
+- No password is introduced. The owner signs in with the Access login already used for the Projects web.
+
+Flow: the client registers itself (only the Claude and ChatGPT callbacks are accepted), sends the owner's browser to `/authorize`, which redirects to `/oauth/consent`. Cloudflare Access protects exactly that path; the service verifies the Access JWT (signature from the team certificate set, issuer, audience, expiry, owner e-mail), shows which connector and callback host ask for access, and issues a code only after the owner clicks Approve (with a CSRF token). The client exchanges the code with PKCE and calls `/mcp` with the bearer token.
+
+Security properties:
+
+- Owner only: no approval without a valid Access assertion for an owner e-mail and an explicit click. A missing or misconfigured Access application fails closed.
+- Codes and tokens are random 256-bit values stored only as SHA-256 digests. Codes are single use and live 5 minutes. Access tokens live 1 hour, refresh tokens 30 days and rotate on every use; a replayed refresh token revokes the whole grant.
+- Tokens are bound to the `/mcp` resource and the `aidford` scope; registration is capped and unused registrations expire after a day.
+- The listener binds to loopback only; Host and Origin headers are checked.
+
+Cloudflare configuration for the MCP hostname:
+
+1. Tunnel ingress `https://<mcp-host>` to `http://127.0.0.1:<port>`.
+2. A self-hosted Access application on path `/oauth/consent` only, policy: allow the owner's e-mail. Its audience tag goes to `AIDFORD_MCP_ACCESS_AUD`.
+3. No Access application may cover the rest of the hostname: `/mcp`, `/.well-known/*`, `/register`, `/token`, `/authorize` and `/revoke` are called by Anthropic and OpenAI servers without a browser session. Bot and WAF rules must let their published egress ranges reach this hostname.
+
+## JARVIS parity
+
+The mapping from the JARVIS memory tools to Aidford tools is MCP-109.

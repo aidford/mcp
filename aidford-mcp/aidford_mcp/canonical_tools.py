@@ -41,7 +41,8 @@ def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False)
     text=json.dumps({"kind":"mcp-job-evidence","jobs":rows},ensure_ascii=False,sort_keys=True)
     return a.command(project,path,version,"submit" if submit else "checkpoint",{"result" if submit else "text":text},who,command_id)
 
-def register(mcp,g):
+def register(mcp,g,execution=True):
+    """Canonical Core tools. execution=False (remote mode) leaves out the job tools: no shell exists there."""
     if g.authority is None:return
     @mcp.tool()
     def aidford_memory(project:str,operation:str,path:str|None=None,text:str|None=None,mode:str="append",version:str|None=None,query:str="",section:str|None=None)->dict:
@@ -73,6 +74,7 @@ def register(mcp,g):
         """Create or edit draft task material using the separately authorized project planner. Never approves, executes, accepts, archives or deletes tasks. Use exact current version for edits."""
         if not g.trusted:raise PermissionError("trusted runtime required")
         return g.authority.planning_call(project,operation,command_id,path,version,action,data)
+    if not execution:return
     @mcp.tool()
     def aidford_run_task(project:str,path:str,version:str,job_id:str,command:str,shell:str="powershell",timeout:int=600,parallel:bool=False,chat_id:str|None=None)->dict:
         """Execute an owner-authorized job explicitly bound to the canonical card and live executor lease."""
