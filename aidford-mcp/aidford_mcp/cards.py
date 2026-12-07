@@ -126,7 +126,8 @@ def take(g, station, project, name, wait=WAIT, clock=time.monotonic, sleep=time.
     card = find(a, project, name)
     if card.get("mode") != "bot":
         return ended(project, card, "This is a manual card: the factory builds only cards handed to the autopilot.",
-                     "The owner hands it to the autopilot in Projects, then ask again.")
+                     "The owner hands it to the autopilot (in Projects, or here with aidford_card_flow step hand_over when the owner "
+                     "tells you), then ask again.")
     if card.get("trashed_at") or card.get("closed"):
         return ended(project, card, "The card is archived or in the trash.", "Pick another card.")
     state = card.get("execution")
@@ -156,11 +157,12 @@ def take(g, station, project, name, wait=WAIT, clock=time.monotonic, sleep=time.
             return ended(project, card, "This server cannot mark the card for ChatGPT: " + str(e),
                          "The owner adds the tag '%s' to the card in Projects, then ask again." % TAG)
     if state == "idle":
-        return waiting(project, card, "The card is not started. Starting a card is the owner's decision in Projects.", 60,
-                       "The owner presses Start on the card in Projects; the planner then plans it within a few minutes. Ask again after that.")
+        return waiting(project, card, "The card is not started. Starting a card is the owner's decision.", 60,
+                       "The owner presses Start in Projects, or tells you to start it (aidford_card_flow step start); the "
+                       "planner then plans it within a few minutes. Ask again after that.")
     if state == "waiting":
         return waiting(project, card, "The card waits for the owner's answer to a question on it.", 120,
-                       "The owner answers in Projects; then ask again.")
+                       "The owner answers in Projects, or gives you the answer for aidford_card action answer; then ask again.")
     if state == "paused":
         return waiting(project, card, "The owner paused the card.", 300, "The owner resumes it in Projects; then ask again.")
     if state == "blocked":

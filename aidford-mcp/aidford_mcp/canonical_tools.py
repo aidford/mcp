@@ -78,7 +78,7 @@ def register(mcp,g,execution=True):
         return {"binding":binding,"result":result}
     @mcp.tool()
     def aidford_card(project:str,path:str,operation:str="get",chat_id:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None,command_id:str|None=None)->dict:
-        """Read or transition the exact canonical Projects card. Mutations require the host-bound identity, current version and command ID. A bot executor also needs the FSM lease; an owner profile may edit, comment, plan and move cards not leased by others, while start, answers, acceptance, trash and merges stay in Projects. chat_id is an optional identity assertion, never a grant."""
+        """Read or transition the exact canonical Projects card. Mutations require the host-bound identity, current version and command ID. A bot executor also needs the FSM lease. The owner's own key takes every card action the owner takes in Projects (edit, comment, properties, move, start, answer, verify, reject, accept, pause, resume, retry, cancel, reopen, hand_over, take_back, trash, restore_trash, merges) and Core decides; do the owner's decisions only when the owner tells you to. It waits while another actor holds the card's lease, except pause and cancel. chat_id is an optional identity assertion, never a grant."""
         a=g.authority
         if operation=="get":return a.card(project,path)
         if operation=="command":
@@ -89,7 +89,7 @@ def register(mcp,g,execution=True):
         raise ValueError("unknown card operation")
     @mcp.tool()
     def aidford_plan_card(project:str,operation:str,command_id:str,path:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None)->dict:
-        """Create or edit draft task material using the separately authorized project planner. Never approves, executes, accepts, archives or deletes tasks. Use exact current version for edits."""
+        """Create or edit task material using the separately authorized project planner. A planner key creates drafts in the initial column and edits only draft material; the owner's own key creates cards in any column and mode (data: title, description, mode, status) and takes any card action. Use exact current version for edits."""
         if not g.trusted:raise PermissionError("trusted runtime required")
         guard(*strings(data or {}))
         if operation=="command" and action=="comment":lease_guard(g.authority,project,path)

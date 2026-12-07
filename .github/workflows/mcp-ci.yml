@@ -8,10 +8,10 @@ on:
 permissions:
   contents: read
 env:
-  # The aidford-core pin (pyproject: aidford-core==0.4.8) is this exact commit
+  # The aidford-core pin (pyproject: aidford-core==0.4.10) is this exact commit
   # of the private aidford/core, the same commit as CORE_REVISION. The full job
   # fails if the two drift apart, so a Core bump updates both.
-  CORE_REVISION: 8c407e1ba724151e19929ff2d8973daa8e6d7a19
+  CORE_REVISION: d44adcff607953930dc689249111919419c02cc9
 jobs:
   # Needs no secret and no Core: the OAuth authorization server, the owner
   # consent page, the full MCP OAuth flow with the SDK client, the privacy
