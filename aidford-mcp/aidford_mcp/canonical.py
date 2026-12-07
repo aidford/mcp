@@ -13,8 +13,9 @@ from aidford_core.contracts import relative
 P="\u041f\u0440\u043e\u0435\u043a\u0442\u044b/"
 T="/\u0417\u0430\u0434\u0430\u0447\u0438/"
 class Authority:
-    def __init__(self,policy_path,workspaces,registry=None,principal=None):
-        self.path=Path(policy_path);self.workspaces=workspaces
+    def __init__(self,policy_path,workspaces,registry=None,principal=None,core_only=False):
+        # core_only: remote mode binds Core projects without local repositories (MCP-108).
+        self.path=Path(policy_path);self.workspaces=workspaces;self.core_only=core_only
         self.policy=self._load()
         self.epoch=self.policy["epoch"]
         self.digest=self._digest(self.policy)
@@ -36,6 +37,13 @@ class Authority:
         else:
             self.r=registry;self.p=principal;self.connection_id=None
         self._validate()
+    @classmethod
+    def for_core(cls,policy_path,registry=None,principal=None):
+        """Remote mode: projects are {space, path}; there is no repository to bind."""
+        from types import SimpleNamespace
+        projects=json.loads(Path(policy_path).read_text(encoding="utf8")).get("projects")
+        if not isinstance(projects,dict) or not projects:raise ValueError("invalid canonical authority policy")
+        return cls(policy_path,{k:SimpleNamespace(project=k) for k in projects},registry,principal,core_only=True)
     @staticmethod
     def _digest(v):return hashlib.sha256(json.dumps(v,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
     @staticmethod
@@ -48,7 +56,9 @@ class Authority:
         if set(self.policy["projects"])!=set(self.workspaces):raise PermissionError("incomplete project bindings")
         identities=set()
         for key,row in self.policy["projects"].items():
-            if set(row)!={"space","path","repo"} or Path(row["repo"]).resolve()!=Path(self.workspaces[key].repo).resolve():raise PermissionError("repository identity mismatch")
+            if self.core_only:
+                if set(row)!={"space","path"}:raise PermissionError("core-only project binding is {space, path}")
+            elif set(row)!={"space","path","repo"} or Path(row["repo"]).resolve()!=Path(self.workspaces[key].repo).resolve():raise PermissionError("repository identity mismatch")
             path=row["path"]
             if not path.startswith(P) or len(path.split("/"))!=2 or relative(path)!=path:raise PermissionError("project path")
             ident=(row["space"],path)
@@ -62,7 +72,7 @@ class Authority:
             if self._connection(cfg["endpoint"],binding["owner"])!=self.connection_id:raise PermissionError("authority connection changed; reconnect")
         if project not in self.workspaces:raise PermissionError("explicit known project required")
         row=self.policy["projects"][project]
-        if Path(row["repo"]).resolve()!=Path(self.workspaces[project].repo).resolve():raise PermissionError("repository identity changed")
+        if not self.core_only and Path(row["repo"]).resolve()!=Path(self.workspaces[project].repo).resolve():raise PermissionError("repository identity changed")
         return row
     def binding(self,project):
         row=self.check(project)

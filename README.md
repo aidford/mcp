@@ -80,6 +80,9 @@ Configure the client with http://127.0.0.1:8000/mcp and that bearer credential.
 Use a separate instance, port, credential and session ID for each client identity.
 The listener is loopback-only; this is not a public OAuth endpoint. For remote
 ChatGPT use a supported secure tunnel with its own authorization and stdio.
+To reach project memory and cards from Claude or ChatGPT without the laptop,
+run the Core-only remote mode with OAuth on the Core host: see
+[Remote owner MCP](docs/REMOTE.md).
 session_ping, session_registry and session_events expose confirmed activity
 and cursor-based events, not inferred online presence.
 
