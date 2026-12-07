@@ -1,8 +1,9 @@
 """Remote MCP authorization (MCP-108). Needs only the MCP SDK, not Core."""
-import asyncio, re, socket, threading, time
+import asyncio, base64, hashlib, re, secrets, socket, sqlite3, threading, time
 from urllib.parse import parse_qs, urlsplit
 import httpx, jwt, pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from aidford_mcp import oauth
 from aidford_mcp.oauth import AccessIdentity, RedirectPolicy, owner_server
 
 TEAM = "https://fixture.cloudflareaccess.com"
@@ -74,9 +75,9 @@ class Running:
         self.thread.join(15)
 
 
-def build_fixture(tmp_path, callback):
+def build_fixture(tmp_path, callback, *more):
     def build(url):
-        mcp = owner_server("Fixture", "fixture", url, tmp_path / "state", identity(), RedirectPolicy([callback]))
+        mcp = owner_server("Fixture", "fixture", url, tmp_path / "state", identity(), RedirectPolicy([callback, *more]))
 
         @mcp.tool()
         def ping() -> str:
@@ -179,9 +180,15 @@ def test_full_owner_oauth_flow(tmp_path):
             fresh = c.post(srv.url + "/token", data=form)
             assert fresh.status_code == 200 and fresh.json()["refresh_token"] != tokens.refresh_token
             assert c.post(srv.url + "/mcp", json={}, headers={"authorization": "Bearer " + tokens.access_token}).status_code == 401
+            # An immediate retry (the client lost the answer) is allowed within the grace...
+            retry = c.post(srv.url + "/token", data=form)
+            assert retry.status_code == 200 and not provider.grants()[0]["revoked"]
+            new = retry.json()["access_token"]
+            assert c.post(srv.url + "/mcp", json={}, headers={"authorization": "Bearer " + new}).status_code != 401
+            # ...a replay after it ends the connection.
+            provider.clock = lambda: time.time() + oauth.REFRESH_GRACE + 1
             replay = c.post(srv.url + "/token", data=form)
             assert replay.status_code == 400 and replay.json()["error"] == "invalid_grant"
-            new = fresh.json()["access_token"]
             assert c.post(srv.url + "/mcp", json={}, headers={"authorization": "Bearer " + new}).status_code == 401
         assert provider.grants()[0]["revoked"]
 
@@ -206,3 +213,207 @@ def test_admin_revocation(tmp_path):
         with httpx.Client(trust_env=False) as c:
             r = c.post(srv.url + "/mcp", json={}, headers={"authorization": "Bearer " + storage.tokens.access_token})
             assert r.status_code == 401
+
+
+# --- HTTP-level checks of the authorization server -----------------------------------------
+
+CB = "http://127.0.0.1:9/callback"
+
+
+def owner_headers():
+    return {"cf-access-jwt-assertion": assertion()}
+
+
+def pkce():
+    verifier = secrets.token_urlsafe(48)
+    return verifier, base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+
+def register(c, url, **extra):
+    return c.post(url + "/register", json={"redirect_uris": [CB], "token_endpoint_auth_method": "none", **extra})
+
+
+def authorize(c, url, client_id, challenge, **extra):
+    return c.get(url + "/authorize", params={"client_id": client_id, "redirect_uri": CB, "response_type": "code",
+                                             "code_challenge": challenge, "code_challenge_method": "S256",
+                                             "state": "st", **extra})
+
+
+def decide(c, location, decision="approve"):
+    page = c.get(location, headers=owner_headers())
+    assert page.status_code == 200, page.text
+    form = dict(re.findall(r"name=(request|csrf) value='([^']+)'", page.text))
+    done = c.post(location.split("?")[0], headers=owner_headers(), data={**form, "decision": decision})
+    assert done.status_code == 303
+    return parse_qs(urlsplit(done.headers["location"]).query)
+
+
+def new_code(c, url, client_id=None):
+    client_id = client_id or register(c, url).json()["client_id"]
+    verifier, challenge = pkce()
+    r = authorize(c, url, client_id, challenge)
+    assert r.status_code == 302, r.text
+    return client_id, verifier, decide(c, r.headers["location"])["code"][0]
+
+
+def exchange(c, url, client_id, code, verifier):
+    return c.post(url + "/token", data={"grant_type": "authorization_code", "code": code, "redirect_uri": CB,
+                                        "client_id": client_id, "code_verifier": verifier})
+
+
+def refresh(c, url, client_id, token):
+    return c.post(url + "/token", data={"grant_type": "refresh_token", "refresh_token": token, "client_id": client_id})
+
+
+def rows(srv, sql):
+    with sqlite3.connect(srv.mcp.oauth.db) as con:
+        return con.execute(sql).fetchall()
+
+
+def bearer(c, url, token):
+    return c.post(url + "/mcp", json={}, headers={"authorization": "Bearer " + token}).status_code
+
+
+def test_registration_is_bounded(tmp_path, monkeypatch):
+    with Running(build_fixture(tmp_path, CB, "http://127.0.0.1:9/cb/*")) as srv, httpx.Client(trust_env=False) as c:
+        assert register(c, srv.url, client_name="x" * 200_000).status_code == 413
+        r = register(c, srv.url, client_name="N‮" + "x" * 10_000, contacts=["someone@example.invalid"],
+                     jwks={"keys": []}, client_uri="https://example.invalid/", redirect_uris=[CB] * 20)
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert body["client_name"] == "N" + "x" * 99 and body["redirect_uris"] == [CB]
+        assert not {"contacts", "jwks", "client_uri"} & {k for k, v in body.items() if v}
+        assert max(len(d) for (d,) in rows(srv, "SELECT data FROM clients")) < 1000
+        five = [f"http://127.0.0.1:9/cb/{i}" for i in range(5)]
+        assert register(c, srv.url, redirect_uris=five).status_code == 201
+        six = register(c, srv.url, redirect_uris=five + ["http://127.0.0.1:9/cb/5"])
+        assert six.status_code == 400 and six.json()["error"] == "invalid_redirect_uri"
+        # At the cap, unapproved registrations give way: squatting cannot lock the owner out.
+        monkeypatch.setattr(oauth, "MAX_CLIENTS", 3)
+        approved, verifier, code = new_code(c, srv.url)
+        assert exchange(c, srv.url, approved, code, verifier).status_code == 200
+        for _ in range(6):
+            assert register(c, srv.url).status_code == 201
+        ids = {i for (i,) in rows(srv, "SELECT id FROM clients")}
+        assert len(ids) == 3 and approved in ids
+        # Only when every slot is an approved connection is a registration refused, cleanly.
+        for _ in range(2):
+            client_id, verifier, code = new_code(c, srv.url)
+            assert exchange(c, srv.url, client_id, code, verifier).status_code == 200
+        full = register(c, srv.url)
+        assert full.status_code == 400 and full.json()["error"] == "invalid_client_metadata"
+
+
+def test_pending_requests_are_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(oauth, "MAX_PENDING_PER_CLIENT", 3)
+    monkeypatch.setattr(oauth, "MAX_PENDING", 5)
+    with Running(build_fixture(tmp_path, CB)) as srv, httpx.Client(trust_env=False) as c:
+        a, b = (register(c, srv.url).json()["client_id"] for _ in range(2))
+        _, challenge = pkce()
+        first = [authorize(c, srv.url, a, challenge).headers["location"] for _ in range(5)]
+        assert len(rows(srv, "SELECT id FROM requests")) == 3
+        assert c.get(first[0], headers=owner_headers()).status_code == 400
+        assert c.get(first[-1], headers=owner_headers()).status_code == 200
+        for _ in range(3):
+            authorize(c, srv.url, b, challenge)
+        assert len(rows(srv, "SELECT id FROM requests")) == 5
+        # Oversized or malformed input is refused before anything is stored.
+        for bad in ({"state": "s" * 513}, {"code_challenge": "x" * 42}, {"code_challenge": "x" * 129},
+                    {"code_challenge": "!" * 43}, {"resource": "https://other.example.invalid/mcp"}):
+            r = authorize(c, srv.url, a, challenge, **bad)
+            assert r.status_code == 302 and r.headers["location"].startswith(CB), bad
+            assert parse_qs(urlsplit(r.headers["location"]).query)["error"] == ["invalid_request"], bad
+        form = {"client_id": a, "redirect_uri": CB, "response_type": "code", "code_challenge": challenge}
+        long = c.post(srv.url + "/authorize", data={**form, "state": "S" * 600})
+        assert long.status_code == 302 and "error=invalid_request" in long.headers["location"]
+        assert c.post(srv.url + "/authorize", data={**form, "state": "S" * 300_000}).status_code == 413
+        assert len(rows(srv, "SELECT id FROM requests")) == 5
+        assert max(len(p) for (p,) in rows(srv, "SELECT params FROM requests")) < 1000
+        # A redirect URI the client did not register is refused at /authorize, without a redirect.
+        wrong = authorize(c, srv.url, a, challenge, redirect_uri="http://127.0.0.1:9/other")
+        assert wrong.status_code == 400 and wrong.json()["error"] == "invalid_request"
+
+
+def test_code_is_single_use_short_lived_and_pkce_bound(tmp_path):
+    with Running(build_fixture(tmp_path, CB)) as srv, httpx.Client(trust_env=False) as c:
+        client_id, verifier, code = new_code(c, srv.url)
+        bad = exchange(c, srv.url, client_id, code, pkce()[0])
+        assert bad.status_code == 400 and bad.json()["error"] == "invalid_grant"
+        assert exchange(c, srv.url, client_id, code, verifier).status_code == 200
+        replay = exchange(c, srv.url, client_id, code, verifier)
+        assert replay.status_code == 400 and replay.json()["error"] == "invalid_grant"
+        client_id, verifier, code = new_code(c, srv.url, client_id)
+        srv.mcp.oauth.clock = lambda: time.time() + oauth.CODE_TTL + 1
+        late = exchange(c, srv.url, client_id, code, verifier)
+        assert late.status_code == 400 and late.json()["error"] == "invalid_grant"
+
+
+def test_racing_exchanges_fail_cleanly(tmp_path):
+    with Running(build_fixture(tmp_path, CB)) as srv, httpx.Client(trust_env=False) as c:
+        client_id, verifier, code = new_code(c, srv.url)
+        provider = srv.mcp.oauth
+
+        async def race():
+            client = await provider.get_client(client_id)
+            loaded = [await provider.load_authorization_code(client, code) for _ in range(2)]
+            first = await provider.exchange_authorization_code(client, loaded[0])
+            with pytest.raises(oauth.TokenError) as lost:
+                await provider.exchange_authorization_code(client, loaded[1])
+            assert lost.value.error == "invalid_grant"
+            stored = await provider.load_refresh_token(client, first.refresh_token)
+            for _ in range(1 + oauth.REFRESH_RETRIES):
+                await provider.exchange_refresh_token(client, stored, [])
+            with pytest.raises(oauth.TokenError):
+                await provider.exchange_refresh_token(client, stored, [])
+        asyncio.run(race())
+        # The same over HTTP, truly concurrent: one exchange wins, the other gets a clean 400.
+        client_id, verifier, code = new_code(c, srv.url, client_id)
+        barrier, statuses = threading.Barrier(4), []
+
+        def post():
+            with httpx.Client(trust_env=False) as own:
+                barrier.wait()
+                statuses.append(exchange(own, srv.url, client_id, code, verifier).status_code)
+        threads = [threading.Thread(target=post) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert sorted(statuses) == [200, 400, 400, 400]
+
+
+def test_connection_lifetime_and_revocation(tmp_path):
+    with Running(build_fixture(tmp_path, CB)) as srv, httpx.Client(trust_env=False) as c:
+        provider = srv.mcp.oauth
+        client_id, verifier, code = new_code(c, srv.url)
+        tokens = exchange(c, srv.url, client_id, code, verifier).json()
+        assert bearer(c, srv.url, tokens["access_token"]) != 401
+        provider.clock = lambda: time.time() + oauth.GRANT_TTL + 1
+        assert refresh(c, srv.url, client_id, tokens["refresh_token"]).json()["error"] == "invalid_grant"
+        provider.clock = time.time
+        client_id, verifier, code = new_code(c, srv.url, client_id)
+        tokens = exchange(c, srv.url, client_id, code, verifier).json()
+        r = c.post(srv.url + "/revoke", data={"token": tokens["access_token"], "client_id": client_id,
+                                                  "client_secret": ""})
+        assert r.status_code == 200
+        assert bearer(c, srv.url, tokens["access_token"]) == 401
+        assert refresh(c, srv.url, client_id, tokens["refresh_token"]).status_code == 400
+
+
+def test_consent_page_checks(tmp_path):
+    with Running(build_fixture(tmp_path, CB)) as srv, httpx.Client(trust_env=False) as c:
+        client_id = register(c, srv.url, client_name="Fixture client").json()["client_id"]
+        _, challenge = pkce()
+        location = authorize(c, srv.url, client_id, challenge).headers["location"]
+        page = c.get(location, headers=owner_headers())
+        assert client_id[:8] in page.text and "Registered:" in page.text and "seconds ago" in page.text
+        form = dict(re.findall(r"name=(request|csrf) value='([^']+)'", page.text))
+        # Without the Access assertion a consent POST is refused and the request stays untouched.
+        bare = c.post(location.split("?")[0], data={**form, "decision": "approve"})
+        assert bare.status_code == 403 and "code=" not in bare.headers.get("location", "")
+        assert c.get(location, headers=owner_headers()).status_code == 200
+        # An expired request can be neither shown nor approved.
+        srv.mcp.oauth.clock = lambda: time.time() + oauth.REQUEST_TTL + 1
+        assert c.get(location, headers=owner_headers()).status_code == 400
+        late = c.post(location.split("?")[0], headers=owner_headers(), data={**form, "decision": "approve"})
+        assert late.status_code == 400

@@ -22,7 +22,7 @@ Start it with `aidford-mcp remote serve`. It is configured entirely by environme
 | `AIDFORD_MCP_ACTOR` | Work actor of this service, a key of `work_profiles.actors` (optional; without it card leases fail closed) |
 | `AIDFORD_MCP_PUBLIC_URL` | `https://<mcp-host>`; the MCP endpoint is this plus `/mcp` |
 | `AIDFORD_MCP_PORT` | loopback port, default 18531 |
-| `AIDFORD_MCP_STATE` | directory for the OAuth database (`oauth.sqlite`) |
+| `AIDFORD_MCP_STATE` | owner-only directory for the OAuth database (`oauth.sqlite`) |
 | `AIDFORD_MCP_ACCESS_TEAM` | `https://<team>.cloudflareaccess.com` |
 | `AIDFORD_MCP_ACCESS_AUD` | audience tag of the Access application on the consent path |
 | `AIDFORD_MCP_OWNER_EMAILS` | comma-separated e-mail(s) allowed to approve connections |
@@ -57,10 +57,15 @@ Flow: the client registers itself (only the Claude and ChatGPT callbacks are acc
 
 Security properties:
 
-- Owner only: no approval without a valid Access assertion for an owner e-mail and an explicit click. A missing or misconfigured Access application fails closed.
-- Codes and tokens are random 256-bit values stored only as SHA-256 digests. Codes are single use and live 5 minutes. Access tokens live 1 hour, refresh tokens 30 days and rotate on every use; a replayed refresh token revokes the whole grant.
-- Tokens are bound to the `/mcp` resource and the `aidford` scope; registration is capped and unused registrations expire after a day.
-- The listener binds to loopback only; Host and Origin headers are checked.
+- Owner only: no approval without a valid Access assertion for an owner e-mail and an explicit click. A missing or misconfigured Access application fails closed. The consent page shows the connector name, the callback host, the first characters of the client ID and when the client registered: a connector the owner just added registered seconds ago, so an older registration or a link someone sent is a warning sign.
+- Codes and tokens are random 256-bit values stored only as SHA-256 digests. Codes are single use and live 5 minutes. Access tokens live 1 hour, refresh tokens 30 days and rotate on every use. A rotated refresh token may be retried twice within 30 seconds (the client lost the answer); after that, presenting it revokes the whole grant. Every connection ends 90 days after approval, and the owner approves again.
+- Tokens are bound to the `/mcp` resource and the `aidford` scope.
+- Unauthenticated input is bounded. OAuth and consent request bodies are limited to 16 KiB. Registration keeps at most 5 redirect URIs (all from the allowlist), a client name cut to 100 printable characters and nothing else of the client's metadata. At most 50 clients are kept: unused registrations expire after a day, and at the cap the oldest registration without an approved connection gives way, so registrations cannot lock the owner out. Pending authorization requests are capped at 20 per client and 200 in all (the oldest give way), `state` at 512 characters and `code_challenge` at 43 to 128 base64url characters.
+- The Access certificate set is cached for 10 minutes, so a key Cloudflare removes stops being accepted.
+- The listener binds to loopback only; Host and Origin headers are checked. Database work runs off the event loop, and bearer checks read without taking the write lock.
+- The state directory is created owner-only (0700) and the databases are 0600. In the service unit set `StateDirectory=aidford-mcp`, `StateDirectoryMode=0700` and `UMask=0077`.
+
+A rate limit on `/register` and `/authorize` at Cloudflare is still worth adding: the caps above bound storage, not how often a stranger can push the owner's pending request out.
 
 Cloudflare configuration for the MCP hostname:
 
