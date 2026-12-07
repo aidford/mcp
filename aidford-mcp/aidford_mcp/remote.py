@@ -4,6 +4,8 @@ Runs on the Core host as a Streamable HTTP service behind a Cloudflare
 tunnel, so Claude (web, desktop, phone) and ChatGPT reach the
 owner's project memory and cards while the laptop is off. Only Core-backed
 tools are exposed: no repository, shell, job runtime or browser exists here.
+The one exception is opt-in (AIDFORD_MCP_DEVICES=on): the owner's own devices
+attach over an outbound long-poll and serve laptop_* tools (device_relay.py).
 Authorization is OAuth 2.1 (see oauth.py); configuration comes from the
 environment so the systemd unit holds no secret.
 """
@@ -154,6 +156,10 @@ class RemoteConfig:
         self.owners = [e for e in need("AIDFORD_MCP_OWNER_EMAILS").split(",") if e.strip()]
         redirects = env.get("AIDFORD_MCP_OAUTH_REDIRECTS", "").strip()
         self.redirects = RedirectPolicy(redirects.split(",") if redirects else None)
+        devices = env.get("AIDFORD_MCP_DEVICES", "").strip().lower()
+        if devices not in {"", "off", "on"}:
+            raise ValueError("AIDFORD_MCP_DEVICES must be on or off")
+        self.devices = devices == "on"
 
     @property
     def resource(self):
@@ -168,12 +174,22 @@ def _role(authority, actor):
         return None
 
 
-def build_server(authority, actor, public_url, state_dir, identity, redirects=None):
-    """Owner-protected FastMCP with the Core tools; authority is a core-only canonical.Authority."""
+def build_server(authority, actor, public_url, state_dir, identity, redirects=None, devices=False):
+    """Owner-protected FastMCP with the Core tools; authority is a core-only canonical.Authority.
+
+    devices=True adds the owner's attached devices (device_relay.py).
+    """
     from mcp.types import ToolAnnotations
     from .canonical_tools import register
-    mcp = owner_server("Aidford MCP", INSTRUCTIONS, public_url, state_dir, identity, redirects)
+    relay = None
+    if devices:
+        from .device_relay import DeviceRelay
+        relay = DeviceRelay(state_dir, public_url)
+    mcp = owner_server("Aidford MCP", INSTRUCTIONS, public_url, state_dir, identity, redirects,
+                       device_consent=relay.consent if relay else None)
     gateway = CoreGateway(authority, actor)
+    if relay:
+        relay.attach(mcp, chat_label=lambda session: gateway.labels.get(session))
     tools = ThreadedTools(mcp)
     reads = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
     register(tools, gateway, execution=False)
@@ -215,7 +231,7 @@ def _authority(config):
 def check(config) -> dict:
     """Deployment check without secrets: policy, Core pin, Work profiles, rules and Access keys."""
     report = {"public_url": config.public_url, "resource": config.resource, "consent_path": CONSENT_PATH,
-              "port": config.port, "actor": config.actor}
+              "port": config.port, "actor": config.actor, "devices": config.devices}
     authority = _authority(config)
     profiles = authority.policy.get("work_profiles", {})
     report["projects"] = sorted(authority.workspaces)
@@ -248,12 +264,16 @@ def main(action: str, grant: str | None = None, env=os.environ) -> int:
             return 2
         print(json.dumps({"revoked": provider.revoke_grant(grant)}))
         return 0
+    if action in ("devices", "device-revoke", "device-audit"):
+        from .device_relay import admin
+        return admin(config.state, action, grant)
     if action == "check":
         report = check(config)
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
     identity = AccessIdentity(config.access_team, config.access_audience, config.owners)
-    mcp = build_server(_authority(config), config.actor, config.public_url, config.state, identity, config.redirects)
+    mcp = build_server(_authority(config), config.actor, config.public_url, config.state, identity, config.redirects,
+                       config.devices)
     import uvicorn
     # Loopback only: the tunnel connector is the single way in.
     uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=config.port, proxy_headers=False,

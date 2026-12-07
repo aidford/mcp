@@ -338,8 +338,10 @@ def args_parser():
     p.add_argument("--data",help="required except for remote")
     sub=p.add_subparsers(dest="command",required=True)
     remote=sub.add_parser("remote",help="Owner-only remote MCP over Core: Streamable HTTP with OAuth, no repository or shell; configured by AIDFORD_MCP_* environment")
-    remote.add_argument("action",choices=["serve","check","grants","revoke"])
-    remote.add_argument("grant",nargs="?",help="grant ID or 'all' (revoke)")
+    remote.add_argument("action",choices=["serve","check","grants","revoke","devices","device-revoke","device-audit"])
+    remote.add_argument("grant",nargs="?",help="grant ID or 'all' (revoke); device ID, name or 'all' (device-revoke); row count (device-audit)")
+    device=sub.add_parser("device",add_help=False,help="This computer as an attached device of the owner's remote MCP; see 'device --help'")
+    device.add_argument("args",nargs=argparse.REMAINDER)
     sub.add_parser("init")
     serve=sub.add_parser("serve")
     serve.add_argument("--session",default=None)
@@ -368,11 +370,19 @@ def args_parser():
     return p
 
 def main(argv=None):
+    argv=sys.argv[1:] if argv is None else list(argv)
+    if argv[:1]==["device"]:
+        # Own options (--home, --help) pass through untouched; argparse.REMAINDER would drop them.
+        from .device import main as device_main
+        sys.exit(device_main(argv[1:]))
     parser=args_parser()
     a=parser.parse_args(argv)
     if a.command=="remote":
         from .remote import main as remote_main
         sys.exit(remote_main(a.action,a.grant))
+    if a.command=="device":
+        from .device import main as device_main
+        sys.exit(device_main(a.args))
     if not (a.repo and a.project and a.data):parser.error("--repo, --project and --data are required")
     w=Workspace(a.repo,a.project,a.data)
     if a.command=="runtime-host":

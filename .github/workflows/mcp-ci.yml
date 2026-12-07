@@ -14,8 +14,9 @@ env:
   CORE_REVISION: 8c407e1ba724151e19929ff2d8973daa8e6d7a19
 jobs:
   # Needs no secret and no Core: the OAuth authorization server, the owner
-  # consent page, the full MCP OAuth flow with the SDK client, and the
-  # privacy filter that guards notes and cards.
+  # consent page, the full MCP OAuth flow with the SDK client, the privacy
+  # filter that guards notes and cards, and the owner's attached devices
+  # (enrollment, signed device requests, relay, audit and the device rails).
   auth:
     name: Remote authorization
     runs-on: ubuntu-latest
@@ -35,7 +36,7 @@ jobs:
           python -m pip install --no-deps -e ./aidford-mcp
       - name: Run Core-free tests
         working-directory: aidford-mcp
-        run: python -m pytest -q -p no:cacheprovider -rfE tests/test_oauth.py tests/test_privacy.py
+        run: python -m pytest -q -p no:cacheprovider -rfE tests/test_oauth.py tests/test_privacy.py tests/test_device.py tests/test_device_relay.py
 
   # Job-level conditions cannot read secrets, so this job tells whether the
   # repository has a CORE_DEPLOY_KEY. Without one the full suite below is
