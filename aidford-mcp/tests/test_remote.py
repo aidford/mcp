@@ -261,3 +261,118 @@ def test_owner_key_reads_acts_and_plans(tmp_path, monkeypatch):
             Authority.for_core(policy)
     finally:
         server.should_exit = True; thread.join(10); sock.close()
+
+
+def test_a_chat_takes_a_factory_card_with_the_owner_key(tmp_path, monkeypatch):
+    """MCP-112 against a real Core service: the owner's key marks the card for ChatGPT and signs it; the factory's bot
+    key claims it and hands its task to the station; the chat takes the task and answers it."""
+    import hashlib, socket, threading, time
+    import uvicorn
+    from aidford_core.remote import RemoteRegistry
+    from aidford_core.service import make_app
+    from aidford_mcp import remote
+    from aidford_mcp.cards import take, submit
+    from aidford_mcp.station import PREFIX, Station, first_job
+    r = SpaceRegistry(tmp_path / "core"); owner = Principal(subject="fixture"); t = Tracker(r, owner)
+    pr = t.project("Demo")
+    card = t.create(pr["space"], pr["path"], "[DEMO-101] Add mul", mode="bot")
+    card = t.command(card["space"], card["path"], card["version"], "start", {}, "human", "start")
+    card = t.command(card["space"], card["path"], card["version"], "plan", {"criteria": ["mul works"]}, "human", "plan")
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); sock.listen(128)
+    url = "http://127.0.0.1:" + str(sock.getsockname()[1])
+    tokens = {"memory": "1" * 48, "owner": "2" * 48, "bot": "3" * 48}
+    rows = [dict(subject=owner.subject, digest=hashlib.sha256(tokens["memory"].encode()).hexdigest(), spaces=[pr["space"]], capabilities=["read", "write"]),
+            dict(subject=owner.subject, digest=hashlib.sha256(tokens["owner"].encode()).hexdigest(), spaces=[pr["space"]], capabilities=["read", "write"],
+                 work_role="human", work_actor="owner-web", work_projects=[pr["path"]]),
+            dict(subject=owner.subject, digest=hashlib.sha256(tokens["bot"].encode()).hexdigest(), spaces=[pr["space"]], capabilities=["read", "write"],
+                 work_role="bot", work_actor="factory-bot", work_projects=[pr["path"]])]
+    (tmp_path / "bindings.json").write_text(json.dumps(rows))
+    server = uvicorn.Server(uvicorn.Config(make_app(r.root, tmp_path / "bindings.json"), log_level="error", access_log=False))
+    thread = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True); thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(.05)
+        files = {}
+        for name, body in [("memory", {"endpoint": url, "owner": tokens["memory"]}), ("binding", {"owner": owner.subject}),
+                           ("work", {"endpoint": url, "credential": tokens["owner"]})]:
+            files[name] = tmp_path / (name + ".json"); files[name].write_text(json.dumps(body))
+        work = str(files["work"])
+        policy = tmp_path / "remote-authority.json"
+        policy.write_text(json.dumps(dict(schema=1, epoch="fixture", projects={"Demo": {"space": pr["space"], "path": pr["path"]}},
+                                          owner_connection=str(files["memory"]), owner_binding=str(files["binding"]),
+                                          connection_id=Authority._connection(url, owner.subject),
+                                          server_authority=RemoteRegistry(url, tokens["memory"]).call("authority"),
+                                          work_profiles={"reader": work, "actors": {"owner-web": {"profile": work, "role": "human"}}}),
+                                     ensure_ascii=False), encoding="utf8")
+        a = Authority.for_core(policy)
+        g = remote.CoreGateway(a, "owner-web")
+        station = Station(tmp_path / "state" / "station.sqlite")
+        out = take(g, station, "Demo", "DEMO-101", wait=0)
+        assert out["status"] == "waiting" and out["card"]["key"] == "DEMO-101"
+        marked = a.card("Demo", card["path"])
+        assert marked["tags"] == ["chatgpt-mcp"] and marked["execution"] == "running" and marked["criteria"] == ["mul works"]
+        comment = marked["comments"][-1]
+        assert comment["role"] == "human" and comment["actor"] == "owner-web" and comment["text"].endswith("_— owner-web_")
+        # The factory's bot key claims the card and hands the step's task to the station.
+        bot = Tracker(RemoteRegistry(url, tokens["bot"]), owner)
+        claimed = bot.command(pr["space"], card["path"], marked["version"], "claim", {"ttl": 120}, "bot", "claim", "factory-bot")
+        lease = claimed["lease"]["id"]
+        station.create({"id": claimed["id"], "title": claimed["title"], "description": "Задача: Add mul", "criteria": ["mul works"],
+                        "version": "aidford.git-candidate.v1", "space": pr["space"], "path": card["path"], "lease_id": lease,
+                        "job_id": first_job(claimed["id"], lease), "artifact": "aidford.git-candidate.v1"})
+        got = take(g, station, "Demo", "DEMO-101", wait=0)
+        assert got["status"] == "task" and got["task"] == "Задача: Add mul"
+        sent = submit(g, station, "Demo", "DEMO-101", got["job_id"], "### calc.py\n```python\nx = 1\n```")
+        assert sent["status"] == "submitted" and station.handle("GET", "/v1/jobs/" + got["job_id"])[1]["evidence"] == PREFIX + "### calc.py\n```python\nx = 1\n```"
+        # The chat never writes on the card while the factory holds it.
+        assert a.card("Demo", card["path"])["version"] == claimed["version"]
+    finally:
+        server.should_exit = True; thread.join(10); sock.close()
+
+
+def test_the_card_tools_exist_only_with_the_station(tmp_path):
+    import asyncio
+    from aidford_mcp.station import Station
+    r, p, t, pr, card, policy = core(tmp_path)
+    a = Authority.for_core(policy, r, p)
+    names = lambda m: {x.name for x in asyncio.run(m.list_tools())}
+    plain = build_server(a, "remote-bot", "https://mcp.example.invalid", tmp_path / "state", identity(), RedirectPolicy([CALLBACK]))
+    assert not names(plain) & {"aidford_take_card", "aidford_submit_edits"}
+    station = Station(tmp_path / "state" / "station.sqlite")
+    full = build_server(a, "remote-bot", "https://mcp.example.invalid", tmp_path / "state", identity(), RedirectPolicy([CALLBACK]),
+                        station=station)
+    assert {"aidford_take_card", "aidford_submit_edits"} <= names(full) and "aidford_take_card" in full.instructions
+    assert not hasattr(full, "devices")
+
+
+def test_the_station_and_the_device_relay_side_by_side(tmp_path):
+    """MCP-112 and MCP-113 together: both tool sets, no shared tool name, state file or HTTP route."""
+    import asyncio
+    from aidford_mcp import device_relay
+    from aidford_mcp.station import Station
+    r, p, t, pr, card, policy = core(tmp_path)
+    a = Authority.for_core(policy, r, p)
+    names = lambda m: {x.name for x in asyncio.run(m.list_tools())}
+    station = Station(tmp_path / "state" / "station.sqlite")
+    both = build_server(a, "remote-bot", "https://mcp.example.invalid", tmp_path / "state", identity(), RedirectPolicy([CALLBACK]),
+                        devices=True, station=station)
+    cards = {"aidford_take_card", "aidford_submit_edits"}
+    assert cards | device_relay.TOOLS <= names(both) and not cards & device_relay.TOOLS and hasattr(both, "devices")
+    assert both.devices.store.db.name != station.path.name
+    devices_only = build_server(a, "remote-bot", "https://mcp.example.invalid", tmp_path / "plain", identity(),
+                                RedirectPolicy([CALLBACK]), devices=True)
+    routes = lambda m: sorted(x.path for x in m._custom_starlette_routes)
+    assert routes(both) == routes(devices_only)  # the station adds no route: it lives on its own Unix socket
+
+
+def test_station_configuration(tmp_path):
+    env = {"AIDFORD_MCP_POLICY": "p.json", "AIDFORD_MCP_STATE": "s", "AIDFORD_MCP_PUBLIC_URL": "https://mcp.example.invalid",
+           "AIDFORD_MCP_ACCESS_TEAM": "https://t.cloudflareaccess.com", "AIDFORD_MCP_ACCESS_AUD": "aud",
+           "AIDFORD_MCP_OWNER_EMAILS": "owner@example.invalid"}
+    assert RemoteConfig(env).station_socket is None
+    c = RemoteConfig({**env, "AIDFORD_MCP_STATION_SOCKET": "/run/station/station.sock", "AIDFORD_MCP_STATION_PEER": "factory"})
+    assert c.station_peers == ["factory"] and str(c.station_socket).replace("\\", "/") == "/run/station/station.sock"
+    for extra in [{"AIDFORD_MCP_STATION_SOCKET": "/run/station/station.sock"}, {"AIDFORD_MCP_STATION_SOCKET": "station.sock", "AIDFORD_MCP_STATION_PEER": "factory"}]:
+        with pytest.raises(ValueError):
+            RemoteConfig({**env, **extra})
