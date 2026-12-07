@@ -19,7 +19,7 @@ Start it with `aidford-mcp remote serve`. It is configured entirely by environme
 | Variable | Meaning |
 |---|---|
 | `AIDFORD_MCP_POLICY` | Core-only authority policy: the canonical policy format with projects as `{space, path}` (no `repo`), plus `owner_connection`, `owner_binding`, `connection_id`, `server_authority` and `work_profiles` as in laptop canonical mode |
-| `AIDFORD_MCP_ACTOR` | Work actor of this service, a key of `work_profiles.actors` (optional; without it card leases fail closed) |
+| `AIDFORD_MCP_ACTOR` | Work actor of this service, a key of `work_profiles.actors` and the actor of that Core credential (optional; without it card actions fail closed) |
 | `AIDFORD_MCP_PUBLIC_URL` | `https://<mcp-host>`; the MCP endpoint is this plus `/mcp` |
 | `AIDFORD_MCP_PORT` | loopback port, default 18531 |
 | `AIDFORD_MCP_STATE` | owner-only directory for the OAuth database (`oauth.sqlite`) |
@@ -29,6 +29,15 @@ Start it with `aidford-mcp remote serve`. It is configured entirely by environme
 | `AIDFORD_MCP_OAUTH_REDIRECTS` | optional override of the redirect allowlist |
 
 `aidford-mcp remote check` validates the policy, the Core authority pin, the Work profiles and the Access certificate endpoint and prints a report without secrets. `remote grants` lists approved connections; `remote revoke <grant|all>` ends them.
+
+### Work identities
+
+Each Work profile is a file `{"endpoint", "credential"}` readable only by the service. `work_profiles` takes one of two shapes:
+
+- Separate keys: `reader` is a read-only key, each `actors` entry is the path of a bot executor key (`"<actor>": "<path>"`), and the optional `planner` is `{actor, profile}` with a Core planner key.
+- The owner's own key (MCP-111): one human Work credential of the owner serves all three, so no extra key is issued: `"reader": "<path>"`, `"actors": {"<actor>": {"profile": "<path>", "role": "human"}}` and `"planner": {"actor": "<actor>", "profile": "<path>", "role": "human"}`.
+
+Core grants a human key everything the owner can do in Projects, so this service narrows it. With the owner key a chat may edit, comment, change properties, checklists, links and order, write the plan of an owner-started card and move cards, but not on a card another actor holds the lease of. Start, answers, verification, acceptance, pause, resume, retry, cancel, trash, merges, workflow and rule changes stay with the owner in Projects, and there are no execution jobs (they need a bot key). `aidford_plan_card` with the owner key keeps the planner's rules: new cards are drafts in the initial column, edits touch only draft material, and the plan needs a card the owner started. The narrowing is enforced by this service, not by Core, so the key file must stay readable only by the service user; `remote check` reports the actor's role (`bot` or `human`).
 
 ## Authorization
 
@@ -94,10 +103,10 @@ The JARVIS memory MCP gave every AI the owner's notes, boards and handoffs. Aidf
 | `task_claim` | `aidford_card(command, claim)` | executor lease on bot cards, 10 to 600 seconds, renew with `heartbeat` |
 | `task_release` | `aidford_card(command, release)` | |
 | `task_move` | `aidford_card(command, ...)` FSM actions | Core decides: executors move bot cards through claim, plan, submit; manual cards and archiving stay with the owner |
-| claimed-card protection | comment guard | a planner comment is refused while an executor holds the lease, because it would break the lease (see below) |
+| claimed-card protection | lease guard | a planner or owner-key change is refused while another actor holds the lease, because it would break the lease (see below) |
 
-Differences that remain by design: an AI cannot move or archive manual cards or accept results (owner only in Core Work); the change journal cannot tell this service's own writes from the owner's, because both use the owner's memory principal; leases belong to the service's Work actor, so two chats of the same service share it and are told apart only by the signature.
+Differences that remain by design: with bot and planner keys an AI cannot move or archive manual cards; with the owner key it can move cards, but no key lets it start cards, answer for the owner or accept results (see Work identities); the change journal cannot tell this service's own writes from the owner's, because both use the owner's memory principal; leases belong to the service's Work actor, so two chats of the same service share it and are told apart only by the signature.
 
 Writes and handoffs are signed: a note write ends with a line `_— <signer>, <date time UTC>_` and a handoff entry starts with `## <date time UTC> — <signer>`. The remote server signs as `<Work actor> / <chat label>`: the label is the name `aidford_session` gave the chat, or until then a random `session-<hex>` label of that MCP session, so unnamed chats never share a signature or a change-feed cursor (a named chat keeps its cursor across sessions). The local server signs with its session id. A replace-write drops the trailing signature lines of the text it replaces, so a note ends with exactly one. Both refuse to write text that looks like a secret (tokens, bearer headers, password or key assignments) or personal data (phone numbers, e-mail addresses, coordinates, map links); the same check guards card data and planner edits. The start brief includes the rules note (`rules_note` in the policy, default `Проекты/Aidford/Правила.md`), so every chat starts with the owner's rules. `aidford_brief`, `aidford_changes` and `aidford_check` exist in both the local and the remote server. `aidford_brief` and `aidford_check` are read-only; `aidford_changes` moves the signer's cursor and `aidford_session` names the chat, so neither is marked read-only (both are non-destructive).
 
-The comment guard is enforced by this MCP only. Core Work itself still accepts a planner comment under a live lease (and the comment breaks the lease); enforcing it in Core is a separate follow-up.
+The lease guard is enforced by this MCP only. Core Work itself still accepts a planner comment or a human change under a live lease (and the change breaks the lease); enforcing it in Core is a separate follow-up.

@@ -38,3 +38,11 @@ def test_planner_requires_explicit_profile_and_scope(tmp_path,monkeypatch):
     g=SimpleNamespace(authority=a,trusted=False)
     register(MCP(),g)
     with pytest.raises(PermissionError):tools["aidford_plan_card"]("A","create","new")
+
+def test_card_comments_name_the_chat():
+    from aidford_mcp.canonical_tools import signed
+    g=SimpleNamespace(signer=lambda:"owner-web / chat")
+    assert signed(g,"comment",{"text":"done \n"})=={"text":"done\n\n_— owner-web / chat_"}
+    # The line has no time, so a retry with the same command ID sends the same data.
+    assert signed(g,"comment",{"text":"done"})==signed(g,"comment",{"text":"done"})
+    assert signed(g,"move",{"status":"done"})=={"status":"done"} and signed(g,"comment",None)=={}

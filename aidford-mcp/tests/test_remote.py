@@ -135,3 +135,91 @@ def test_check_against_core_service(tmp_path, monkeypatch):
             actor(remote.CoreGateway(a, "unapproved"), "Demo")
     finally:
         server.should_exit = True; thread.join(10); sock.close()
+
+
+def test_owner_key_reads_acts_and_plans(tmp_path, monkeypatch):
+    """One human owner Work key serves reader, actor and planner (MCP-111), held to the owner surface."""
+    import hashlib, socket, threading, time
+    import uvicorn
+    from aidford_core.remote import RemoteRegistry
+    from aidford_core.service import make_app
+    from aidford_mcp import remote
+    from aidford_mcp.canonical_tools import actor
+    r = SpaceRegistry(tmp_path / "core"); owner = Principal(subject="fixture"); t = Tracker(r, owner)
+    pr = t.project("Demo")
+    note = t.create(pr["space"], pr["path"], "Manual", mode="manual")
+    ready = t.create(pr["space"], pr["path"], "Ready", mode="bot")
+    ready = t.command(ready["space"], ready["path"], ready["version"], "start", {}, "human", "start-ready")
+    leased = t.create(pr["space"], pr["path"], "Leased", mode="bot")
+    leased = t.command(leased["space"], leased["path"], leased["version"], "start", {}, "human", "start-leased")
+    leased = t.command(leased["space"], leased["path"], leased["version"], "claim", {"ttl": 120}, "bot", "claim-leased", "worker")
+    idle = t.create(pr["space"], pr["path"], "Idle", mode="bot")
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); sock.listen(128)
+    url = "http://127.0.0.1:" + str(sock.getsockname()[1])
+    tokens = {"memory": "1" * 48, "owner": "2" * 48}
+    rows = [dict(subject=owner.subject, digest=hashlib.sha256(tokens["memory"].encode()).hexdigest(), spaces=[pr["space"]], capabilities=["read", "write"]),
+            dict(subject=owner.subject, digest=hashlib.sha256(tokens["owner"].encode()).hexdigest(), spaces=[pr["space"]], capabilities=["read", "write"],
+                 work_role="human", work_actor="owner-web", work_projects=[pr["path"]])]
+    (tmp_path / "bindings.json").write_text(json.dumps(rows))
+    server = uvicorn.Server(uvicorn.Config(make_app(r.root, tmp_path / "bindings.json"), log_level="error", access_log=False))
+    thread = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True); thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(.05)
+        files = {}
+        for name, body in [("memory", {"endpoint": url, "owner": tokens["memory"]}), ("binding", {"owner": owner.subject}),
+                           ("work", {"endpoint": url, "credential": tokens["owner"]})]:
+            files[name] = tmp_path / (name + ".json"); files[name].write_text(json.dumps(body))
+        work = str(files["work"])
+        cfg = dict(schema=1, epoch="fixture", projects={"Demo": {"space": pr["space"], "path": pr["path"]}},
+                   owner_connection=str(files["memory"]), owner_binding=str(files["binding"]),
+                   connection_id=Authority._connection(url, owner.subject),
+                   server_authority=RemoteRegistry(url, tokens["memory"]).call("authority"),
+                   work_profiles={"reader": work, "actors": {"owner-web": {"profile": work, "role": "human"}},
+                                  "planner": {"actor": "owner-web", "profile": work, "role": "human"}})
+        policy = tmp_path / "remote-authority.json"
+        policy.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf8")
+        env = {"AIDFORD_MCP_POLICY": str(policy), "AIDFORD_MCP_STATE": str(tmp_path / "state"), "AIDFORD_MCP_PUBLIC_URL": "https://mcp.example.invalid",
+               "AIDFORD_MCP_ACCESS_TEAM": "https://t.cloudflareaccess.com", "AIDFORD_MCP_ACCESS_AUD": "aud",
+               "AIDFORD_MCP_OWNER_EMAILS": "owner@example.invalid", "AIDFORD_MCP_ACTOR": "owner-web"}
+        monkeypatch.setattr(remote.AccessIdentity, "keys_reachable", lambda self: True)
+        report = remote.check(remote.RemoteConfig(env))
+        assert report["ok"] and report["work_reader"] and report["work_actor"] == "human" and report["work_planner"]
+        assert tokens["owner"] not in json.dumps(report)
+        a = Authority.for_core(policy)
+        assert len(a.tasks("Demo")) == 4
+        who = actor(remote.CoreGateway(a, "owner-web"), "Demo")
+        note = a.command("Demo", note["path"], note["version"], "comment", {"text": "from chat"}, who, "owner-comment")
+        assert note["comments"][-1]["role"] == "human" and note["comments"][-1]["actor"] == "owner-web"
+        note = a.command("Demo", note["path"], note["version"], "move", {"status": "done"}, who, "owner-move")
+        assert note["status"] == "done"
+        # Owner decisions, executor leases and destructive changes stay in Projects.
+        for card, action in [(idle, "start"), (note, "trash"), (ready, "claim"), (ready, "answer")]:
+            with pytest.raises(PermissionError, match="stays with the owner"):
+                a.command("Demo", card["path"], card["version"], action, {}, who, "denied-" + action)
+        # A human key needs no lease, so it waits for a running executor's.
+        with pytest.raises(PermissionError, match="leased by worker"):
+            a.command("Demo", leased["path"], leased["version"], "comment", {"text": "x"}, who, "leased-comment")
+        with pytest.raises(PermissionError, match="leased by worker"):
+            a.planning_call("Demo", "command", "leased-plan", leased["path"], leased["version"], "comment", {"text": "x"})
+        with pytest.raises(PermissionError, match="bot executor"):
+            a.executor_card("Demo", ready["path"], who)
+        # Planning with the owner key keeps the planner's rules.
+        draft = a.planning_call("Demo", "create", "draft", data={"title": "Draft", "mode": "bot"})
+        assert draft["title"] == "Draft" and draft["execution"] == "idle" and not draft.get("done")
+        with pytest.raises(PermissionError, match="drafts only"):
+            a.planning_call("Demo", "create", "queued", data={"title": "Queued", "status": "done"})
+        with pytest.raises(PermissionError):
+            a.planning_call("Demo", "command", "start-draft", draft["path"], draft["version"], "start", {})
+        planned = a.planning_call("Demo", "command", "plan", ready["path"], ready["version"], "plan", {"criteria": ["tests pass"]})
+        assert planned["execution"] == "running" and planned["criteria"] == ["tests pass"]
+        with pytest.raises(PermissionError, match="draft"):
+            a.planning_call("Demo", "command", "late-edit", planned["path"], planned["version"], "edit", {"title": "Late"})
+        # Only bot and human roles are accepted for actors; the policy is checked at load.
+        cfg["work_profiles"]["actors"]["owner-web"]["role"] = "verifier"
+        policy.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf8")
+        with pytest.raises(PermissionError, match="Work identity"):
+            Authority.for_core(policy)
+    finally:
+        server.should_exit = True; thread.join(10); sock.close()
