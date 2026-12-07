@@ -12,7 +12,7 @@ Claude / ChatGPT servers
   -> Core loopback API                 notes (memory) and Work (cards)
 ```
 
-Remote mode exposes Core tools only: projects, notes, handoffs, cards and draft planning. There is no repository, shell, job runtime or browser on the server, so a leaked token can at most read and write the owner's notes and act on cards through the identities Core grants to this service. The one opt-in exception is `AIDFORD_MCP_DEVICES=on`: the owner's own enrolled devices attach over an outbound long-poll and serve `laptop_*` tools to the owner's connections; see [Owner devices](DEVICE.md) for what that adds to a leaked token.
+Remote mode exposes Core tools only: projects, notes, handoffs, cards and draft planning. There is no repository, shell, job runtime or browser on the server, so a leaked token can at most read and write the owner's notes and act on cards through the identities Core grants to this service. The one opt-in exception is `AIDFORD_MCP_DEVICES=on`: the owner's own enrolled devices attach over an outbound long-poll and serve `laptop_*` tools to the owner's connections; see [Owner devices](DEVICE.md) for what that adds to a leaked token. With the factory station (below), a leaked token can also answer the factory's tasks for ChatGPT; such an answer is code that still passes the factory's own checks (scope, tests, CI, acceptance) before it reaches a main branch.
 
 Start it with `aidford-mcp remote serve`. It is configured entirely by environment variables, so the service unit holds no secret:
 
@@ -28,6 +28,8 @@ Start it with `aidford-mcp remote serve`. It is configured entirely by environme
 | `AIDFORD_MCP_OWNER_EMAILS` | comma-separated e-mail(s) allowed to approve connections |
 | `AIDFORD_MCP_OAUTH_REDIRECTS` | optional override of the redirect allowlist |
 | `AIDFORD_MCP_DEVICES` | `on` to let the owner's enrolled devices attach (MCP-113, [Owner devices](DEVICE.md)); default off |
+| `AIDFORD_MCP_STATION_SOCKET` | optional: absolute path of the factory station's Unix socket (MCP-112), in a directory only this service may write, for example its systemd runtime directory |
+| `AIDFORD_MCP_STATION_PEER` | with the socket: the system user(s) of the factory service allowed to use it, comma-separated |
 
 `aidford-mcp remote check` validates the policy, the Core authority pin, the Work profiles and the Access certificate endpoint and prints a report without secrets. `remote grants` lists approved connections; `remote revoke <grant|all>` ends them. `remote devices`, `remote device-revoke <id|name|all>` and `remote device-audit [rows]` do the same for devices.
 
@@ -39,6 +41,26 @@ Each Work profile is a file `{"endpoint", "credential"}` readable only by the se
 - The owner's own key (MCP-111): one human Work credential of the owner serves all three, so no extra key is issued: `"reader": "<path>"`, `"actors": {"<actor>": {"profile": "<path>", "role": "human"}}` and `"planner": {"actor": "<actor>", "profile": "<path>", "role": "human"}`.
 
 Core grants a human key everything the owner can do in Projects, so this service narrows it. With the owner key a chat may edit, comment, change properties, checklists, links and order, write the plan of an owner-started card and move cards, but not on a card another actor holds the lease of. Start, answers, verification, acceptance, pause, resume, retry, cancel, trash, merges, workflow and rule changes stay with the owner in Projects, and there are no execution jobs (they need a bot key). `aidford_plan_card` with the owner key keeps the planner's rules: new cards are drafts in the initial column, edits touch only draft material, and the plan needs a card the owner started. The narrowing is enforced by this service, not by Core, so the key file must stay readable only by the service user; `remote check` reports the actor's role (`bot` or `human`).
+
+## ChatGPT takes a card and does it (MCP-112)
+
+The owner tells ChatGPT, in any chat with this connector, "take card CODE-123 and do it". The chat becomes one more executor of the Aidford factory (aidford/code), and the factory stays the only way into a project's main branch:
+
+```
+ChatGPT chat --aidford_take_card / aidford_submit_edits--> this service --station.sqlite--
+Aidford factory --executor contract /v1 over a Unix socket (only the factory's user)--> the same station
+Core Work: the card, its tag chatgpt-mcp, the factory's lease, comments and history
+```
+
+- `aidford_take_card(project, card, wait)` names the card by its key in the title (`CODE-123`), its ID or its path. It tags a bot card `chatgpt-mcp` with the owner's Work key and signs a comment that ChatGPT takes it. The factory's routing gives such a card to its "ChatGPT MCP" executor only, and every other executor leaves it alone. Once the factory has planned the card and claimed it, its executor hands the step's task to the station: the factory's own text, with the files and tests the step needs at the plan's base. The tool returns that task. Before then it says why (not started, the planner's turn, the factory's turn, a question, a pause, a block) and when to ask again, waiting up to `wait` seconds (default 20, at most 45) for the task in the same call.
+- `aidford_submit_edits(project, card, job_id, answer)` stores the chat's answer for that task. The factory reads it on its next look and runs it through the same path as an answer from a ChatGPT tab: parse, one candidate commit, sandbox tests, CI, merge and acceptance. An answer that does not parse is asked once more: `aidford_take_card` then returns the retry, with the reason at its top. An answer with something that looks like a key or token is refused.
+- The card's state is read with `aidford_card` as before. While the factory holds the card's lease, the chat writes nothing on the card. The factory comments who wrote the edits once it built the candidate from them.
+- Starting a card, answering its questions, retrying a blocked card and acceptance stay with the owner in Projects (see Work identities). A card the owner has not started is tagged and waits for the start.
+- The factory hands this executor one card at a time. A task no chat answers within 6 hours fails with that reason, and the factory blocks the card, so a forgotten chat never holds a card for good; the owner retries it in Projects.
+
+The station is the executor contract `aidford.executor.v1` that Browser Handoff serves for a ChatGPT tab on the owner's computer (`/v1/capabilities`, `/v1/ready`, `/v1/jobs`, `/v1/jobs/<id>`, `/v1/jobs/<id>/cancel`), so the factory drives it with its existing ChatGPT executor. It listens only on the Unix socket in `AIDFORD_MCP_STATION_SOCKET`, never on the network, and serves only the system users in `AIDFORD_MCP_STATION_PEER` (checked with `SO_PEERCRED`), so it needs no extra key. It keeps the tasks and answers of attempts in `station.sqlite` in the state directory, nothing else; ended tasks are removed after 30 days. Without `AIDFORD_MCP_STATION_SOCKET` the two tools do not exist. The station is independent of `AIDFORD_MCP_DEVICES` (MCP-113): it adds no route to the public HTTP app, keeps its own `station.sqlite` beside the relay's `devices.sqlite`, and `remote check` reports it under `station`, beside `devices`.
+
+Service unit additions for the station: `RuntimeDirectory=<name>` and `RuntimeDirectoryMode=0755` (the socket's directory; the factory may traverse it, only this service writes it), and the socket path inside it in `AIDFORD_MCP_STATION_SOCKET`. In the factory's `adapters.json` the executor is a row of kind `ChatGPT MCP` whose endpoint is `unix:<socket path>` and whose plugin credential is empty (aidford/code `EXECUTOR-CONTRACT.md`).
 
 ## Authorization
 

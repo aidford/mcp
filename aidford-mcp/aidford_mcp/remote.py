@@ -33,6 +33,11 @@ INSTRUCTIONS = ("Aidford: the owner's project memory (Core notes) and cards (Cor
                 "Use aidford_memory for notes, aidford_cards/aidford_card to read and transition cards, aidford_plan_card "
                 "to create or edit draft cards, aidford_changes for what changed since your last look, and finish with "
                 "aidford_memory operation=handoff: what was done, what is left, where it is.")
+# MCP-112: when this server runs the factory's ChatGPT station.
+STATION_INSTRUCTIONS = (" When the owner asks you to take a card and do it, call aidford_take_card(project, card): it returns the "
+                        "factory's task for the card's current step; answer it in the chat as the task says and hand the "
+                        "answer over with aidford_submit_edits. The factory checks it, runs the tests and CI, merges and asks "
+                        "for acceptance.")
 _current = threading.local()
 
 
@@ -160,6 +165,13 @@ class RemoteConfig:
         if devices not in {"", "off", "on"}:
             raise ValueError("AIDFORD_MCP_DEVICES must be on or off")
         self.devices = devices == "on"
+        # MCP-112: the factory's ChatGPT station, a Unix socket only the named system users may use (station.py).
+        from .station import socket_path
+        socket_value = env.get("AIDFORD_MCP_STATION_SOCKET", "").strip()
+        self.station_socket = socket_path(socket_value) if socket_value else None
+        self.station_peers = [x.strip() for x in env.get("AIDFORD_MCP_STATION_PEER", "").split(",") if x.strip()]
+        if self.station_socket and not self.station_peers:
+            raise ValueError("AIDFORD_MCP_STATION_PEER (the factory's system user) is required with AIDFORD_MCP_STATION_SOCKET")
 
     @property
     def resource(self):
@@ -174,10 +186,11 @@ def _role(authority, actor):
         return None
 
 
-def build_server(authority, actor, public_url, state_dir, identity, redirects=None, devices=False):
+def build_server(authority, actor, public_url, state_dir, identity, redirects=None, devices=False, station=None):
     """Owner-protected FastMCP with the Core tools; authority is a core-only canonical.Authority.
 
-    devices=True adds the owner's attached devices (device_relay.py).
+    devices=True adds the owner's attached devices (device_relay.py). With a station (MCP-112) a chat also takes
+    factory cards and hands their answers back (cards.py).
     """
     from mcp.types import ToolAnnotations
     from .canonical_tools import register
@@ -185,8 +198,8 @@ def build_server(authority, actor, public_url, state_dir, identity, redirects=No
     if devices:
         from .device_relay import DeviceRelay
         relay = DeviceRelay(state_dir, public_url)
-    mcp = owner_server("Aidford MCP", INSTRUCTIONS, public_url, state_dir, identity, redirects,
-                       device_consent=relay.consent if relay else None)
+    mcp = owner_server("Aidford MCP", INSTRUCTIONS + (STATION_INSTRUCTIONS if station is not None else ""), public_url,
+                       state_dir, identity, redirects, device_consent=relay.consent if relay else None)
     gateway = CoreGateway(authority, actor)
     if relay:
         relay.attach(mcp, chat_label=lambda session: gateway.labels.get(session))
@@ -200,7 +213,8 @@ def build_server(authority, actor, public_url, state_dir, identity, redirects=No
         profiles = authority.policy.get("work_profiles", {})
         return {"projects": sorted(gateway.workspaces), "actor": gateway.session.id, "mode": "remote",
                 "card_role": _role(authority, gateway.session.id),
-                "card_planner": isinstance(profiles.get("planner"), dict)}
+                "card_planner": isinstance(profiles.get("planner"), dict),
+                "card_executor": station is not None}
 
     @tools.tool(annotations=reads)
     def aidford_cards(project: str, offset: int = 0, limit: int = 100, detail: bool = False) -> dict:
@@ -218,6 +232,9 @@ def build_server(authority, actor, public_url, state_dir, identity, redirects=No
 
     from .parity import Cursors, register as register_parity
     register_parity(tools, gateway, Cursors(Path(state_dir) / "cursors.sqlite"))
+    if station is not None:
+        from .cards import register as register_cards
+        register_cards(tools, gateway, station)
 
     mcp.gateway = gateway
     return mcp
@@ -245,6 +262,13 @@ def check(config) -> dict:
     identity = AccessIdentity(config.access_team, config.access_audience, config.owners)
     report["access_keys"] = identity.keys_reachable()
     report["ok"] = report["access_keys"]
+    if config.station_socket:
+        try:
+            from .station import peers
+            report["station"] = {"socket": str(config.station_socket), "peers": len(peers(config.station_peers))}
+        except (KeyError, ValueError, ImportError) as e:
+            report["station"] = {"socket": str(config.station_socket), "error": type(e).__name__ + ": unknown station peer"}
+            report["ok"] = False
     return report
 
 
@@ -272,8 +296,14 @@ def main(action: str, grant: str | None = None, env=os.environ) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
     identity = AccessIdentity(config.access_team, config.access_audience, config.owners)
+    station = None
+    if config.station_socket:
+        # MCP-112: the factory hands ChatGPT's tasks to this station; it lives as long as this service.
+        from .station import Station, listen, peers
+        station = Station(config.state / "station.sqlite")
+        listen(config.station_socket, station, peers(config.station_peers))
     mcp = build_server(_authority(config), config.actor, config.public_url, config.state, identity, config.redirects,
-                       config.devices)
+                       config.devices, station)
     import uvicorn
     # Loopback only: the tunnel connector is the single way in.
     uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=config.port, proxy_headers=False,
