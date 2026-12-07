@@ -151,10 +151,14 @@ class Authority:
                 i=max(0,fold.find(terms[0])-80);out.append({"path":path,"excerpt":body[i:i+250]})
                 if len(out)>=limit:break
         return out
-    def write(self,project,path,text,mode,expected=None):
+    def write(self,project,path,text,mode,expected=None,signer=None):
         ref=self.ref(project,path)
         # Cards are exclusively managed by the same Projects FSM.
         if T in path:raise PermissionError("use aidford_card; direct task edits forbidden")
+        if signer is not None:
+            from .privacy import guard
+            guard(text,path)
+            text=unsigned(text).rstrip("\n")+"\n\n"+signature(signer)
         journal=ref.path.rsplit("/",1)[1].casefold() in {"\u0440\u0435\u0448\u0435\u043d\u0438\u044f.md","handoff.md"}
         if journal and mode=="replace":raise PermissionError("use journal append")
         if mode=="append" and journal:
@@ -169,12 +173,59 @@ class Authority:
         # Preserve append-only decision and handoff journals through Core's append API.
         n=self.r.write(self.p,ref,text,mode,expected)
         return {"path":path,"version":n["version"],"text":n["text"]}
-    def handoff(self,project,text):
+    def handoff(self,project,text,signer=None):
         row=self.check(project);ref=self.ref(project,row["path"]+"/HANDOFF.md")
+        if signer is not None:
+            from .privacy import guard
+            guard(text)
+            # One dated, signed entry per handoff, as the JARVIS journal had (MCP-109).
+            text="## "+stamp()+" — "+signer+"\n\n"+text.strip()
         try:n=self.r.read(self.p,ref)
         except FileNotFoundError:return self.r.write(self.p,ref,text,"create")
         # Core append journal is serialized by Core. Never retry uncertain writes.
         return self.r.write(self.p,ref,text,"append",n["version"])
+    def last_handoff(self,project,limit=3000):
+        row=self.check(project)
+        try:text=self.read(project,row["path"]+"/HANDOFF.md")["text"]
+        except FileNotFoundError:return None
+        entries=re.split(r"(?m)^(?=## )",text)
+        last=entries[-1].strip()
+        return last if len(last)<=limit else last[:limit]+"\n[truncated; read HANDOFF.md]"
+    def rules_path(self):
+        """The owner's rules note for every AI; policy key rules_note, default in the Aidford project."""
+        path=self.policy.get("rules_note",P+"Aidford/Правила.md")
+        return path if isinstance(path,str) else None
+    def rules(self,limit=12000):
+        path=self.rules_path()
+        try:project=self.resolve(path)
+        except PermissionError:return {"path":path,"error":"rules note is outside the bound projects"}
+        try:text=self.read(project,path)["text"]
+        except FileNotFoundError:return {"path":path,"error":"rules note not found"}
+        return {"path":path,"text":text if len(text)<=limit else text[:limit]+"\n[truncated; read the note]"}
+    def changes(self,project,since):
+        """One page of Core's change journal for the project's space, filtered to the project."""
+        row=self.check(project);prefix=row["path"]+"/"
+        if not isinstance(since,int) or since<0:raise ValueError("invalid cursor")
+        page=self.r.changes(self.p,row["space"],since) if hasattr(self.r,"changes") else self.r.call("changes",space_id=row["space"],since=since)
+        events=[{k:e.get(k) for k in ("seq","path","actor","at","revision")} for e in page["events"] if str(e.get("path","")).startswith(prefix)]
+        return {"events":events,"next_since":page["next_since"],"possibly_more":page["possibly_more"]}
+    def latest_change(self,project):
+        """Newest sequence number of the space journal (exponential, then binary search; Core lists forward only)."""
+        row=self.check(project)
+        def after(x):
+            page=self.r.changes(self.p,row["space"],x) if hasattr(self.r,"changes") else self.r.call("changes",space_id=row["space"],since=x)
+            return page["events"]
+        low,high=0,1
+        while after(high):
+            low,high=high,high*2
+            if high>1<<40:raise ValueError("change journal too long")
+        # Invariant: something exists after low, nothing after high.
+        if not after(low):return low
+        while high-low>1:
+            mid=(low+high)//2
+            if after(mid):low=mid
+            else:high=mid
+        return high
     def tracker(self,project,actor=None):
         self.check(project)
         from aidford_core.work import Tracker
@@ -234,6 +285,21 @@ class Authority:
         lease=c.get("lease") or {}
         if c["mode"]!="bot" or c["execution"]!="running" or lease.get("actor")!=actor or lease.get("role")!="bot" or lease.get("expires",0)<=time.time():raise PermissionError("active canonical executor lease required")
         return {**self.binding(project),"card_path":path,"card_id":c["id"],"card_version":expected,"actor":actor,"lease_id":lease.get("id"),"policy_digest":self.digest}
+
+def stamp():
+    return time.strftime("%Y-%m-%d %H:%M UTC",time.gmtime())
+
+_SIGNED=re.compile(r"(?:\A|\n)[ \t]*_\u2014 [^\n]*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC_\s*\Z")
+
+def unsigned(text):
+    """Text without its trailing signature lines, so a replace-write ends with exactly one."""
+    while True:
+        cut=_SIGNED.sub("",text)
+        if cut==text:return text
+        text=cut
+
+def signature(signer):
+    return "_— "+signer+", "+stamp()+"_"
 
 def from_gateway(gateway,registry):
     """Authority is opt-in for standalone; the deployed owner wrapper requires it."""

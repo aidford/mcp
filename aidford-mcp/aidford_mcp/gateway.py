@@ -232,6 +232,9 @@ class Gateway:
                 self.workspaces[name]=Workspace(entry["repo"],name,entry["data"])
         from .canonical import from_gateway
         self.authority=from_gateway(self,registry)
+    def signer(self):
+        """Name that signs notes and handoffs written through this server."""
+        return self.session.id
     def workspace(self,project=None):
         if getattr(self,"authority",None) is not None and project is None:raise PermissionError("explicit canonical project required")
         return self.workspaces[project or self.default]

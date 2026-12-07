@@ -200,6 +200,9 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
     gateway.explicit_session=explicit_session
     from .canonical_tools import register as register_canonical_tools
     register_canonical_tools(mcp,gateway)
+    if gateway.authority is not None:
+        from .parity import Cursors,register as register_parity
+        register_parity(mcp,gateway,Cursors(w.data/"canonical-cursors.sqlite"))
     from .browser import register as register_browser
     register_browser(mcp,gateway)
     @mcp.tool()

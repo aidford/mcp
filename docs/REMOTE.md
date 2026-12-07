@@ -1,4 +1,4 @@
-# Remote owner MCP (MCP-108)
+# Remote owner MCP (MCP-108, MCP-109)
 
 Aidford MCP normally runs on the owner's laptop over stdio. Remote mode runs it on the Core host instead, so Claude (web, desktop and phone apps) and ChatGPT can use the owner's project memory and cards while the laptop is off.
 
@@ -73,6 +73,31 @@ Cloudflare configuration for the MCP hostname:
 2. A self-hosted Access application on path `/oauth/consent` only, policy: allow the owner's e-mail. Its audience tag goes to `AIDFORD_MCP_ACCESS_AUD`.
 3. No Access application may cover the rest of the hostname: `/mcp`, `/.well-known/*`, `/register`, `/token`, `/authorize` and `/revoke` are called by Anthropic and OpenAI servers without a browser session. Bot and WAF rules must let their published egress ranges reach this hostname.
 
-## JARVIS parity
+## JARVIS parity (MCP-109)
 
-The mapping from the JARVIS memory tools to Aidford tools is MCP-109.
+The JARVIS memory MCP gave every AI the owner's notes, boards and handoffs. Aidford keeps the same jobs on top of Core: notes are Core notes, cards are Core Work cards with an FSM, and the handoff is a per-project journal.
+
+| JARVIS tool | Aidford tool | Notes |
+|---|---|---|
+| `memory_brief` | `aidford_brief(project)` | new: the rules note, project note, state, board summary, last handoff entry and pending changes in one call |
+| `memory_session` | `aidford_session(project, chat_id)` | remote: names the chat; writes and handoffs are signed `actor / chat` |
+| `memory_list` | `aidford_projects`, `aidford_memory(list)` | |
+| `memory_read` | `aidford_memory(read, path, section)` | returns the version for replace |
+| `memory_search` | `aidford_memory(search)` | |
+| `memory_write` | `aidford_memory(write)` | create, append, replace with version; signed; refuses secrets and personal data |
+| `memory_handoff` | `aidford_memory(handoff)` | appends a dated, signed entry to `<project>/HANDOFF.md` |
+| `memory_changes` | `aidford_changes(project, since)` | new: Core change journal, cursor kept per signer |
+| `memory_check` | `aidford_check(project)` | new: lists notes with secrets or personal data by path, line and kind, never the value |
+| `task_list` | `aidford_cards`, `aidford_card(get)` | |
+| `task_add` | `aidford_plan_card(create)` | planner identity; new cards start in the initial column |
+| `task_set` | `aidford_plan_card(command, properties/edit)` | draft cards only |
+| `task_claim` | `aidford_card(command, claim)` | executor lease on bot cards, 10 to 600 seconds, renew with `heartbeat` |
+| `task_release` | `aidford_card(command, release)` | |
+| `task_move` | `aidford_card(command, ...)` FSM actions | Core decides: executors move bot cards through claim, plan, submit; manual cards and archiving stay with the owner |
+| claimed-card protection | comment guard | a planner comment is refused while an executor holds the lease, because it would break the lease (see below) |
+
+Differences that remain by design: an AI cannot move or archive manual cards or accept results (owner only in Core Work); the change journal cannot tell this service's own writes from the owner's, because both use the owner's memory principal; leases belong to the service's Work actor, so two chats of the same service share it and are told apart only by the signature.
+
+Writes and handoffs are signed: a note write ends with a line `_— <signer>, <date time UTC>_` and a handoff entry starts with `## <date time UTC> — <signer>`. The remote server signs as `<Work actor> / <chat label>`: the label is the name `aidford_session` gave the chat, or until then a random `session-<hex>` label of that MCP session, so unnamed chats never share a signature or a change-feed cursor (a named chat keeps its cursor across sessions). The local server signs with its session id. A replace-write drops the trailing signature lines of the text it replaces, so a note ends with exactly one. Both refuse to write text that looks like a secret (tokens, bearer headers, password or key assignments) or personal data (phone numbers, e-mail addresses, coordinates, map links); the same check guards card data and planner edits. The start brief includes the rules note (`rules_note` in the policy, default `Проекты/Aidford/Правила.md`), so every chat starts with the owner's rules. `aidford_brief`, `aidford_changes` and `aidford_check` exist in both the local and the remote server. `aidford_brief` and `aidford_check` are read-only; `aidford_changes` moves the signer's cursor and `aidford_session` names the chat, so neither is marked read-only (both are non-destructive).
+
+The comment guard is enforced by this MCP only. Core Work itself still accepts a planner comment under a live lease (and the comment breaks the lease); enforcing it in Core is a separate follow-up.

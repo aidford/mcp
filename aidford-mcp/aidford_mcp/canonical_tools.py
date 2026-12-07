@@ -1,6 +1,8 @@
 """Explicit canonical project/card tools for the owner MCP."""
 import hashlib,json,time
 from pathlib import Path
+from .parity import signer
+from .privacy import guard,strings
 
 def actor(g,project,chat_id=None):
     """Caller labels are not credentials. Use the host-bound session identity."""
@@ -41,6 +43,12 @@ def job_evidence(g,project,path,version,chat_id,job_ids,command_id,submit=False)
     text=json.dumps({"kind":"mcp-job-evidence","jobs":rows},ensure_ascii=False,sort_keys=True)
     return a.command(project,path,version,"submit" if submit else "checkpoint",{"result" if submit else "text":text},who,command_id)
 
+def lease_guard(a,project,path):
+    """A comment changes the card version and breaks a running executor's lease: wait for its release."""
+    lease=(a.card(project,path) or {}).get("lease") or {}
+    if lease.get("expires",0)>time.time():
+        raise PermissionError(f"card is leased by {lease.get('actor')} until {time.strftime('%H:%M UTC',time.gmtime(lease['expires']))}; comment after the lease ends")
+
 def register(mcp,g,execution=True):
     """Canonical Core tools. execution=False (remote mode) leaves out the job tools: no shell exists there."""
     if g.authority is None:return
@@ -54,10 +62,10 @@ def register(mcp,g,execution=True):
         elif operation=="read":result=a.read(project,path,section)
         elif operation=="write":
             if not g.trusted:raise PermissionError("trusted worker only")
-            result=a.write(project,path,text,mode,version)
+            result=a.write(project,path,text,mode,version,signer=signer(g))
         elif operation=="handoff":
             if not g.trusted:raise PermissionError("trusted worker only")
-            result=a.handoff(project,text)
+            result=a.handoff(project,text,signer=signer(g))
         else:raise ValueError("unknown memory operation")
         return {"binding":binding,"result":result}
     @mcp.tool()
@@ -67,12 +75,15 @@ def register(mcp,g,execution=True):
         if operation=="get":return a.card(project,path)
         if operation=="command":
             if not version or not command_id or not action:raise ValueError("version/action/command_id required")
+            guard(*strings(data or {}))
             return a.command(project,path,version,action,data or {},actor(g,project,chat_id),command_id)
         raise ValueError("unknown card operation")
     @mcp.tool()
     def aidford_plan_card(project:str,operation:str,command_id:str,path:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None)->dict:
         """Create or edit draft task material using the separately authorized project planner. Never approves, executes, accepts, archives or deletes tasks. Use exact current version for edits."""
         if not g.trusted:raise PermissionError("trusted runtime required")
+        guard(*strings(data or {}))
+        if operation=="command" and action=="comment":lease_guard(g.authority,project,path)
         return g.authority.planning_call(project,operation,command_id,path,version,action,data)
     if not execution:return
     @mcp.tool()
