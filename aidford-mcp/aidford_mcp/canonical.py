@@ -12,6 +12,13 @@ from aidford_core.contracts import relative
 
 P="\u041f\u0440\u043e\u0435\u043a\u0442\u044b/"
 T="/\u0417\u0430\u0434\u0430\u0447\u0438/"
+# Executor actions of a bot profile, as Core grants them.
+BOT_ACTIONS=frozenset({"claim","heartbeat","release","plan","checkpoint","ask","submit","comment","move","block"})
+# The owner's own Work key acting through MCP (MCP-111): card material, the plan and moves.
+# Owner decisions (start, answer, verify, accept), lifecycle control, executor leases and
+# destructive or structural changes stay with the owner in Projects.
+OWNER_ACTIONS=frozenset({"edit","properties","comment","checklist_add","checklist_edit","checklist_toggle",
+                         "link_add","link_remove","reorder","plan","move"})
 class Authority:
     def __init__(self,policy_path,workspaces,registry=None,principal=None,core_only=False):
         # core_only: remote mode binds Core projects without local repositories (MCP-108).
@@ -33,6 +40,8 @@ class Authority:
             profiles=self.policy.get("work_profiles")
             if not isinstance(profiles,dict) or not {"reader","actors"}<=set(profiles) or set(profiles)-{"reader","actors","planner"} or not isinstance(profiles["actors"],dict) or not isinstance(profiles["reader"],str):
                 raise PermissionError("canonical Work profiles required; no raw task fallback")
+            for name in profiles["actors"]:self.work_identity(name)
+            if "planner" in profiles:self._planner()
             self.p=Principal(subject=binding["owner"])
         else:
             self.r=registry;self.p=principal;self.connection_id=None
@@ -232,7 +241,7 @@ class Authority:
         if not self.remote:return Tracker(self.r,self.p)
         from aidford_core.remote import RemoteRegistry
         profiles=self.policy["work_profiles"]
-        path=profiles["reader"] if actor is None else profiles["actors"].get(actor)
+        path=profiles["reader"] if actor is None else self.work_identity(actor)[0]
         if not isinstance(path,str) or not path:raise PermissionError("no approved Work identity for this executor")
         # Profile is created by the owner/authorized administrator. Never derive
         # privilege from a chat-supplied actor or fall back to the memory token.
@@ -241,26 +250,47 @@ class Authority:
             raise PermissionError("Work endpoint mismatch")
         remote=RemoteRegistry(cfg["endpoint"],cfg["credential"]).pin_authority(self.policy["server_authority"])
         return Tracker(remote,self.p)
+    def work_identity(self,actor):
+        """(profile path, Work role) of an approved actor. A plain path is a bot executor profile;
+        {"profile", "role": "human"} is the owner's own Work key acting as the owner (MCP-111)."""
+        entry=((self.policy.get("work_profiles") or {}).get("actors") or {}).get(actor)
+        if isinstance(entry,str) and entry:return entry,"bot"
+        if isinstance(entry,dict) and set(entry)=={"profile","role"} and entry["role"] in ("bot","human") \
+           and isinstance(entry["profile"],str) and entry["profile"]:
+            return entry["profile"],entry["role"]
+        raise PermissionError("no approved Work identity for this executor")
+    def _planner(self):
+        """Planner profile: a planner-role key, or the owner's human key limited to the planner surface."""
+        config=self.policy["work_profiles"].get("planner")
+        role=config.get("role","planner") if isinstance(config,dict) else None
+        if not isinstance(config,dict) or set(config)-{"role"}!={"actor","profile"} or not config["actor"] \
+           or role not in ("planner","human") or not isinstance(config["profile"],str):
+            raise PermissionError("no approved card planner")
+        return config,role
     def planning_call(self,project,operation,command_id,path=None,version=None,action=None,data=None):
-        """Use a separately enrolled planner, never the memory or executor identity."""
+        """Draft task material through the planner profile, never the memory identity."""
         row=self.check(project)
         if not self.remote:raise PermissionError("remote scoped planner required")
-        config=self.policy["work_profiles"].get("planner")
-        if not isinstance(config,dict) or set(config)!={"actor","profile"} or not config["actor"]:
-            raise PermissionError("no approved card planner")
+        config,role=self._planner()
         if not command_id:raise ValueError("stable command ID required")
         from aidford_core.remote import RemoteRegistry
         cfg=json.loads(Path(config["profile"]).read_text(encoding="utf8"))
         if set(cfg)!={"endpoint","credential"} or cfg["endpoint"].rstrip("/")!=self.endpoint.rstrip("/"):
             raise PermissionError("planner endpoint mismatch")
         remote=RemoteRegistry(cfg["endpoint"],cfg["credential"]).pin_authority(self.policy["server_authority"])
-        args=dict(command_id=command_id,expected_role="planner",expected_actor=config["actor"],data=data or {})
+        args=dict(command_id=command_id,expected_role=role,expected_actor=config["actor"],data=data or {})
+        # Core holds a planner key to drafts and the planner surface. It grants a human key more,
+        # so an owner key planning through MCP is held to the same rules here (MCP-111).
         if operation=="create":
             if path is not None or version is not None or action is not None:raise ValueError("creation arguments")
+            if role=="human" and "status" in args["data"]:raise PermissionError("planner may create drafts only")
             return remote.work_call("create",row["space"],row["path"],**args)
         if operation=="command":
             if not version or not action:raise ValueError("version and action required")
             ref=self.ref(project,path)
+            if role=="human":
+                from aidford_core.work.planning import validate
+                card=self.card(project,path);validate(card,action,args["data"]);self._not_leased(card,config["actor"])
             return remote.work_call("command",ref.space_id,ref.path,expected=version,action=action,**args)
         raise ValueError("unknown planner operation")
 
@@ -269,11 +299,22 @@ class Authority:
         return c
     def command(self,project,path,expected,action,data,actor,command_id):
         ref=self.ref(project,path);t=self.tracker(project,actor)
-        if action not in {"claim","heartbeat","release","plan","checkpoint","ask","submit","comment","move","block"}:raise PermissionError("executor action")
-        return t.command(ref.space_id,ref.path,expected,action,data,"bot",command_id,actor)
+        role=self.work_identity(actor)[1] if self.remote else "bot"
+        if role=="bot" and action not in BOT_ACTIONS:raise PermissionError("executor action")
+        if role=="human":
+            if action not in OWNER_ACTIONS:raise PermissionError("this card action stays with the owner in Projects")
+            # A human key needs no lease and would break a running executor's: wait for its release.
+            self._not_leased(t.get(ref.space_id,ref.path),actor)
+        return t.command(ref.space_id,ref.path,expected,action,data,role,command_id,actor)
+    @staticmethod
+    def _not_leased(card,actor):
+        lease=(card or {}).get("lease") or {}
+        if lease.get("expires",0)>time.time() and lease.get("actor")!=actor:
+            raise PermissionError(f"card is leased by {lease.get('actor')} until {time.strftime('%H:%M UTC',time.gmtime(lease['expires']))}; act after the lease ends")
     def executor_card(self,project,path,actor):
         ref=self.ref(project,path)
         if not self.remote:return self.card(project,path)
+        if self.work_identity(actor)[1]!="bot":raise PermissionError("execution jobs need a bot executor profile")
         t=self.tracker(project,actor)
         return t.r.work_call("get",ref.space_id,ref.path,expected_role="bot",expected_actor=actor)
     def job_binding(self,project,path,expected,actor):

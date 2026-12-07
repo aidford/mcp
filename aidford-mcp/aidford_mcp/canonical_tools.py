@@ -49,6 +49,14 @@ def lease_guard(a,project,path):
     if lease.get("expires",0)>time.time():
         raise PermissionError(f"card is leased by {lease.get('actor')} until {time.strftime('%H:%M UTC',time.gmtime(lease['expires']))}; comment after the lease ends")
 
+def signed(g,action,data):
+    """A card comment names the chat that wrote it: an owner key shares its Core actor with the Projects web.
+    No time in the line, so a retry with the same command ID stays identical."""
+    data=dict(data or {})
+    if action=="comment" and isinstance(data.get("text"),str):
+        data["text"]=data["text"].rstrip()+"\n\n_— "+signer(g)+"_"
+    return data
+
 def register(mcp,g,execution=True):
     """Canonical Core tools. execution=False (remote mode) leaves out the job tools: no shell exists there."""
     if g.authority is None:return
@@ -70,13 +78,14 @@ def register(mcp,g,execution=True):
         return {"binding":binding,"result":result}
     @mcp.tool()
     def aidford_card(project:str,path:str,operation:str="get",chat_id:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None,command_id:str|None=None)->dict:
-        """Read or transition the exact canonical Projects card. Mutations require a host-bound executor identity, current version, command ID and FSM lease. chat_id is an optional identity assertion, never a grant."""
+        """Read or transition the exact canonical Projects card. Mutations require the host-bound identity, current version and command ID. A bot executor also needs the FSM lease; an owner profile may edit, comment, plan and move cards not leased by others, while start, answers, acceptance, trash and merges stay in Projects. chat_id is an optional identity assertion, never a grant."""
         a=g.authority
         if operation=="get":return a.card(project,path)
         if operation=="command":
             if not version or not command_id or not action:raise ValueError("version/action/command_id required")
             guard(*strings(data or {}))
-            return a.command(project,path,version,action,data or {},actor(g,project,chat_id),command_id)
+            who=actor(g,project,chat_id)
+            return a.command(project,path,version,action,signed(g,action,data),who,command_id)
         raise ValueError("unknown card operation")
     @mcp.tool()
     def aidford_plan_card(project:str,operation:str,command_id:str,path:str|None=None,version:str|None=None,action:str|None=None,data:dict|None=None)->dict:
@@ -84,6 +93,7 @@ def register(mcp,g,execution=True):
         if not g.trusted:raise PermissionError("trusted runtime required")
         guard(*strings(data or {}))
         if operation=="command" and action=="comment":lease_guard(g.authority,project,path)
+        if operation=="command":data=signed(g,action,data)
         return g.authority.planning_call(project,operation,command_id,path,version,action,data)
     if not execution:return
     @mcp.tool()

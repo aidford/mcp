@@ -160,6 +160,14 @@ class RemoteConfig:
         return self.public_url + "/mcp"
 
 
+def _role(authority, actor):
+    """Work role of the configured actor ('bot' executor or 'human' owner key), or None."""
+    try:
+        return authority.work_identity(actor)[1] if actor else None
+    except PermissionError:
+        return None
+
+
 def build_server(authority, actor, public_url, state_dir, identity, redirects=None):
     """Owner-protected FastMCP with the Core tools; authority is a core-only canonical.Authority."""
     from mcp.types import ToolAnnotations
@@ -175,7 +183,7 @@ def build_server(authority, actor, public_url, state_dir, identity, redirects=No
         """List the owner's projects bound to this server. Pass one of them as project to every other tool."""
         profiles = authority.policy.get("work_profiles", {})
         return {"projects": sorted(gateway.workspaces), "actor": gateway.session.id, "mode": "remote",
-                "card_actions": isinstance(profiles.get("actors", {}).get(gateway.session.id), str),
+                "card_role": _role(authority, gateway.session.id),
                 "card_planner": isinstance(profiles.get("planner"), dict)}
 
     @tools.tool(annotations=reads)
@@ -213,7 +221,7 @@ def check(config) -> dict:
     report["projects"] = sorted(authority.workspaces)
     report["work_reader"] = isinstance(profiles.get("reader"), str)
     report["work_planner"] = isinstance(profiles.get("planner"), dict)
-    report["work_actor"] = bool(config.actor and isinstance(profiles.get("actors", {}).get(config.actor), str))
+    report["work_actor"] = _role(authority, config.actor)
     report["core_reachable"] = True
     for project in authority.workspaces:
         authority.list(project)
