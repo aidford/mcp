@@ -62,7 +62,13 @@ def register(mcp,g,execution=True):
     if g.authority is None:return
     @mcp.tool()
     def aidford_memory(project:str,operation:str,path:str|None=None,text:str|None=None,mode:str="append",version:str|None=None,query:str="",section:str|None=None)->dict:
-        """Read and write project notes in the canonical Core only; explicit project required. Use aidford_card for task changes."""
+        """Read and write the owner's notes in the canonical Core. project is a name from aidford_projects for that
+        project's notes (paths inside «Проекты/<project>/»), or "vault" for his notes outside projects, anywhere else in
+        his vault (for example «Знания/…» or «Поток/…»): use "vault" to record what the owner asks you to remember
+        there. "vault" takes read, search and write; list, brief and handoff need a project. Folders closed to AI
+        (System, Ключница, Ключи) are refused. Operations: list, brief, search (query), read (path, optional section),
+        write (path, text, mode create, replace or append; replace needs the version read), handoff (text). Use
+        aidford_card for task changes."""
         a=g.authority;binding=a.binding(project)
         if operation=="list":result=a.list(project)
         elif operation=="brief":result=a.brief(project)

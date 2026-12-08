@@ -208,7 +208,11 @@ def server(workspace, session, port=8000, registry=None, trusted_runtime=False, 
     @mcp.tool()
     def aidford_projects()->dict:
         """Discover owner-configured projects and capabilities. No model inference is invoked."""
-        return {"projects":list(gateway.workspaces),"default":gateway.default,"trusted_runtime":gateway.trusted}
+        out={"projects":list(gateway.workspaces),"default":gateway.default,"trusted_runtime":gateway.trusted}
+        if gateway.authority is not None:
+            # MCP-115: aidford_memory also takes project "vault", the owner's notes outside projects.
+            vault=gateway.authority.vault_entry();out["vault"]=vault["meaning"]
+        return out
     @mcp.tool()
     def aidford_context(project:str|None=None,query:str="",budget:int=16000,chat_id:str|None=None)->dict:
         """Start a browser chat or resume work with bounded project state, relevant memory, tasks, Git and recent jobs."""

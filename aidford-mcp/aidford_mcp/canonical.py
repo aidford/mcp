@@ -6,7 +6,7 @@ The authority file is owner-local configuration, not a second memory store.
 from __future__ import annotations
 import hashlib,json,os,re,threading,time
 from pathlib import Path
-from aidford_core.spaces import Principal,NoteRef
+from aidford_core.spaces import Principal,NoteRef,HIDDEN
 from aidford_core.memory import frontmatter,Conflict,version
 from aidford_core.contracts import relative
 
@@ -28,6 +28,33 @@ INBOX="Входящие"
 INBOX_COMMAND="aidford-mcp-common-inbox"
 NOTES_ELSEWHERE=("this project's notes live in its own Core space, which this server's memory key does not reach; "
                  "its cards work (aidford_cards, aidford_card)")
+# MCP-115: the owner's whole vault, the memory key's home space, as one more project name for aidford_memory. It holds
+# the notes outside projects («Знания/…» and every other folder); project notes stay with their project.
+VAULT="vault"
+VAULT_MEANING=("the owner's notes outside projects (for example «Знания/…»): aidford_memory read, search and write; "
+               "project notes go through their project")
+VAULT_ONLY=("project 'vault' (the owner's notes outside projects) takes only aidford_memory read, search and write; "
+            "listing the whole vault is too heavy, find notes with search. Brief, handoff, cards and the change feed "
+            "need a project from aidford_projects")
+# Closed to AI in every operation: Core's hidden top-level system folders and the owner's keys; a «Ключница» folder
+# (or note) anywhere, as Core's vault API closes it.
+CLOSED_TOP=frozenset({"system","ключи","ключница",*HIDDEN})
+CLOSED_ANY=frozenset({"ключница"})
+CLOSED="closed to AI: System, Ключница and Ключи are not served"
+# Core's full-text search answers at most this many hits; project notes and closed folders are then left out.
+SEARCH_HITS=50
+def closed(path):
+    """Whether a vault path is in a folder closed to AI (System, Ключница, Ключи)."""
+    parts=[x.casefold() for x in path.split("/")]
+    stem=lambda x:x[:-3] if x.endswith(".md") else x
+    return stem(parts[0]) in CLOSED_TOP or any(stem(x) in CLOSED_ANY for x in parts)
+def vault_refusal(path):
+    """Why project 'vault' does not serve this path: None, "project" for a project's note, or the reason."""
+    try:safe=isinstance(path,str) and bool(path) and relative(path)==path
+    except ValueError:safe=False
+    if not safe:return "project 'vault' needs a relative note path, for example «Знания/<folder>/<note>.md»"
+    if path.split("/",1)[0].casefold()==P[:-1].casefold():return "project"
+    return CLOSED if closed(path) else None
 class Authority:
     def __init__(self,policy_path,workspaces,registry=None,principal=None,core_only=False):
         # core_only: remote mode binds Core projects without local repositories (MCP-108).
@@ -86,6 +113,7 @@ class Authority:
         return x
     def _validate(self):
         if set(self.policy["projects"])!=set(self.workspaces):raise PermissionError("incomplete project bindings")
+        if VAULT in self.policy["projects"]:raise PermissionError("project name 'vault' is reserved for the owner's vault")
         identities=set()
         for key,row in self.policy["projects"].items():
             if self.core_only:
@@ -96,13 +124,16 @@ class Authority:
             ident=(row["space"],path)
             if ident in identities:raise PermissionError("duplicate project authority")
             identities.add(ident)
-    def check(self,project):
+    def _fresh(self):
         if self._digest(self._load())!=self.digest:raise PermissionError("authority changed; reconnect MCP")
         if self.connection_id is not None:
             cfg=json.loads(Path(self.policy["owner_connection"]).read_text(encoding="utf8"))
             binding=json.loads(Path(self.policy["owner_binding"]).read_text(encoding="utf8"))
             if self._connection(cfg["endpoint"],binding["owner"])!=self.connection_id:raise PermissionError("authority connection changed; reconnect")
+    def check(self,project):
+        self._fresh()
         if not isinstance(project,str):raise PermissionError("explicit known project required")
+        if project==VAULT:raise PermissionError(VAULT_ONLY)
         if project not in self.workspaces:return self._found_row(project)
         row=self.policy["projects"][project]
         if not self.core_only and Path(row["repo"]).resolve()!=Path(self.workspaces[project].repo).resolve():raise PermissionError("repository identity changed")
@@ -147,7 +178,7 @@ class Authority:
             title=r.get("title") if isinstance(r.get("title"),str) and r["title"].strip() else path[len(P):]
             seen[(r["space"],path)]={"space":r["space"],"path":path,"title":title[:200]}
             count[path]=count.get(path,0)+1
-        taken=set(self.policy["projects"]);out={}
+        taken=set(self.policy["projects"])|{VAULT};out={}
         for (space,path),row in sorted(seen.items(),key=lambda x:(x[0][1],x[0][0])):
             base=path[len(P):]
             name=base if count[path]==1 and base not in taken else base+" · "+space[:8]
@@ -173,7 +204,32 @@ class Authority:
         return space in self._memory_spaces
     def _notes_scope(self,project):
         if project not in self.workspaces and not self.notes_reachable(project):raise PermissionError(NOTES_ELSEWHERE)
+    def vault(self):
+        """The space of project 'vault' (MCP-115): the memory key's home space."""
+        self._fresh()
+        home=self.home()
+        if home is None:
+            raise PermissionError("project 'vault' is unavailable: this server has no single home space "
+                                  "(set home_space in the policy)")
+        return home
+    def vault_entry(self):
+        """What aidford_projects says about project 'vault': its meaning, or why it is unavailable."""
+        try:self.vault()
+        except PermissionError as e:return {"available":False,"meaning":str(e)}
+        return {"available":True,"meaning":VAULT_MEANING}
+    def vault_ref(self,path):
+        """A note of the owner's vault outside projects; closed folders are refused."""
+        home=self.vault();why=vault_refusal(path)
+        if why=="project":
+            name=self.name_of(home,P+path.split("/")[1]) if path.count("/")>=2 else None
+            raise PermissionError("project notes go through their project: "+(f"use project {name!r}" if name else
+                                  "pick it in aidford_projects"))
+        if why:raise PermissionError(why)
+        return NoteRef(space_id=home,path=path)
     def binding(self,project):
+        if project==VAULT:
+            return {"authority_epoch":self.epoch,"registry_id":self.policy.get("server_authority",{}).get("registry_id"),
+                    "space":self.vault(),"path":"","source":"Core","project":VAULT}
         row=self.check(project)
         return {"authority_epoch":self.epoch,"registry_id":self.policy.get("server_authority",{}).get("registry_id"),"space":row["space"],"path":row["path"],"source":"Core","project":project}
     def ref(self,project,path):
@@ -191,8 +247,10 @@ class Authority:
         spaces={v["space"] for v in self.policy["projects"].values()}
         return next(iter(spaces)) if len(spaces)==1 else None
     def read(self,project,path,section=None):
-        self._notes_scope(project)
-        n=self.r.read(self.p,self.ref(project,path))
+        if project==VAULT:n=self.r.read(self.p,self.vault_ref(path))
+        else:
+            self._notes_scope(project)
+            n=self.r.read(self.p,self.ref(project,path))
         text=n["text"]
         if section:
             lines=text.splitlines();start=None;level=0
@@ -248,6 +306,7 @@ class Authority:
             except FileNotFoundError:pass
         return out
     def search(self,project,query,limit=20):
+        if project==VAULT:return self._vault_search(query,limit)
         self.check(project)
         if not query.strip():return []
         out=[];terms=query.casefold().split()
@@ -258,15 +317,31 @@ class Authority:
                 i=max(0,fold.find(terms[0])-80);out.append({"path":path,"excerpt":body[i:i+250]})
                 if len(out)>=limit:break
         return out
+    def _vault_search(self,query,limit):
+        """Core's full-text index of the home space (every term, whole words); project notes and closed folders
+        are left out of its first SEARCH_HITS hits."""
+        home=self.vault()
+        if not isinstance(query,str) or not query.strip():return []
+        rows=self.r.search(self.p,home,query,SEARCH_HITS) if hasattr(self.r,"search") else \
+            self.r.call("search",space_id=home,query=query,limit=SEARCH_HITS)
+        out=[]
+        for row in rows:
+            path=row["ref"]["path"]
+            if vault_refusal(path) is not None:continue
+            out.append({"path":path,"excerpt":row.get("excerpt","")})
+            if len(out)>=limit:break
+        return out
     def write(self,project,path,text,mode,expected=None,signer=None):
-        ref=self.ref(project,path);self._notes_scope(project)
-        # Cards are exclusively managed by the same Projects FSM.
-        if T in path:raise PermissionError("use aidford_card; direct task edits forbidden")
+        if project==VAULT:ref=self.vault_ref(path)
+        else:ref=self.ref(project,path);self._notes_scope(project)
+        # Cards are exclusively managed by the same Projects FSM. Work owns only project task folders, which a vault
+        # path never reaches, so a folder of that name elsewhere in the vault holds plain notes.
+        if project!=VAULT and T in path:raise PermissionError("use aidford_card; direct task edits forbidden")
         if signer is not None:
             from .privacy import guard
             guard(text,path)
             text=unsigned(text).rstrip("\n")+"\n\n"+signature(signer)
-        journal=ref.path.rsplit("/",1)[1].casefold() in {"\u0440\u0435\u0448\u0435\u043d\u0438\u044f.md","handoff.md"}
+        journal=ref.path.rsplit("/",1)[-1].casefold() in {"\u0440\u0435\u0448\u0435\u043d\u0438\u044f.md","handoff.md"}
         if journal and mode=="replace":raise PermissionError("use journal append")
         if mode=="append" and journal:
             old=self.read(project,path)

@@ -58,7 +58,8 @@ def test_remote_tools_over_oauth(tmp_path):
     with Running(build) as srv:
         out = connect(srv.url, Browser(), Memory(), session)
     projects = json.loads(out["aidford_projects"][0].content[0].text)
-    assert projects["projects"] == ["Demo"] and projects["mode"] == "remote"
+    # MCP-115: the owner's vault (notes outside projects) is listed after the projects.
+    assert projects["projects"] == ["Demo", "vault"] and projects["mode"] == "remote"
     assert all(not x.isError for x in out["aidford_memory"][:3]), out["aidford_memory"]
     assert "done: remote fixture" in out["aidford_memory"][2].content[0].text
     assert json.loads(out["aidford_cards"][0].content[0].text)["total_cards"] == 1
