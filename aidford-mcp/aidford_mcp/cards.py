@@ -274,6 +274,9 @@ def register(mcp, g, station):
     """The card tools, when this server runs the station (remote mode with AIDFORD_MCP_STATION_SOCKET)."""
     from mcp.types import ToolAnnotations
     acts = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+    # CODE-194: a trial changes no card, repository or attempt: it only asks the factory for a test run. Read-only, so a
+    # chat in a factory workstation tab runs it without a confirmation nobody is there to give.
+    tests = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
     @mcp.tool(annotations=acts)
     def aidford_take_card(project: str, card: str, wait: int = WAIT) -> dict:
@@ -293,7 +296,7 @@ def register(mcp, g, station):
         is asked once more through aidford_take_card."""
         return submit(g, station, project, card, job_id, answer)
 
-    @mcp.tool(annotations=acts)
+    @mcp.tool(annotations=tests)
     def aidford_try_edits(project: str, card: str, answer: str, wait: int = TRY_WAIT) -> dict:
         """Test a draft answer to a factory task before giving it: the Aidford factory applies its edits at the card's
         plan base and runs the card's acceptance tests in its sandbox, then returns which tests failed, the line where
