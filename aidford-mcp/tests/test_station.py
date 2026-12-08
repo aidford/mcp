@@ -199,3 +199,46 @@ def test_trials_are_bounded(station):
     assert station.handle("POST", "/v1/trials/" + "0" * 32, {"trial_id": "0" * 32, "result": {"passed": True}}) == (422, {"error": "No such trial"})
     assert station.handle("POST", "/v1/trials/x", {"trial_id": "x", "result": {"passed": True}})[0] == 422
     assert len(station.handle("GET", "/v1/trials")[1]["trials"]) == st.TRIAL_BATCH
+
+
+def test_a_read_waits_for_the_factory_once_and_the_file_comes_back(station):
+    """CODE-201: aidford_read_file queues a path; the factory reads it on /v1/reads and posts the file back."""
+    assert station.handle("GET", "/v1/capabilities")[1]["reads"] is True
+    r = station.read(CARD, "ui-preview/app.js", "owner / chat-one", "lease-1")
+    assert r["state"] == "queued" and r["path"] == "ui-preview/app.js"
+    assert station.read(CARD, "ui-preview/app.js", "owner / chat-one", "lease-1") == r  # one read per path and attempt
+    assert station.read(CARD, "ui-preview/app.js", "owner / chat-one", "lease-2")["read_id"] != r["read_id"]
+    status, out = station.handle("GET", "/v1/reads")
+    assert status == 200 and out["reads"][0] == {"read_id": r["read_id"], "card": CARD, "path": "ui-preview/app.js", "created": 1000.0}
+    big = {"path": "ui-preview/app.js", "base": "b" * 40, "text": "ї" * 240_000, "lines": 1, "editable": True}
+    body = {"read_id": r["read_id"], "result": big}
+    assert len(st.canonical(body).encode()) > 300_000  # a file of 240 kB is more than a task, and fits a read
+    assert station.handle("POST", "/v1/reads/" + r["read_id"], body) == (200, {"read_id": r["read_id"], "state": "done"})
+    assert station.handle("POST", "/v1/reads/" + r["read_id"], body)[0] == 200  # the same answer again
+    assert station.handle("POST", "/v1/reads/" + r["read_id"], {"read_id": r["read_id"], "result": {"error": "x"}})[0] == 422
+    assert station.read_state(r["read_id"])["result"] == big
+    assert station.read(CARD, "ui-preview/app.js", "owner / chat-one", "lease-1")["result"] == big  # served once
+    assert [x["path"] for x in station.handle("GET", "/v1/reads")[1]["reads"]] == ["ui-preview/app.js"]  # lease-2's
+
+
+def test_reads_expire_are_bounded_and_take_only_a_file_folder_or_why(station):
+    r = station.read(CARD, "", "chat")
+    station.now[0] += st.READ_TTL + 1
+    gone = station.read_state(r["read_id"])
+    assert gone["state"] == "failed" and "did not serve this file" in gone["error"]
+    assert station.read(CARD, "", "chat")["state"] == "queued"  # asked again: waits once more
+    for n in range(st.READS - 1):
+        station.read("card-%d" % n, "a.py", "chat")
+    with pytest.raises(Refused, match="files to serve already"):
+        station.read("card-x", "a.py", "chat")
+    with pytest.raises(Refused, match="path"):
+        station.read(CARD, "x" * 301, "chat")
+    assert len(station.handle("GET", "/v1/reads")[1]["reads"]) == st.READ_BATCH
+    ident = station.handle("GET", "/v1/reads")[1]["reads"][0]["read_id"]
+    assert station.handle("POST", "/v1/reads/" + ident, {"read_id": ident, "result": {"passed": True}})[0] == 422
+    assert station.handle("POST", "/v1/reads/" + ident, {"read_id": "0" * 32, "result": {"error": "x"}})[0] == 422
+    assert station.handle("POST", "/v1/reads/" + "0" * 32, {"read_id": "0" * 32, "result": {"error": "x"}}) == (422, {"error": "No such read"})
+    assert station.handle("POST", "/v1/reads/" + ident, {"read_id": ident, "result": {"entries": ["a.py"], "more": 0}})[0] == 200
+    with pytest.raises(Refused, match="Job exceeds size"):  # the larger request bound is for files, not tasks
+        station.create({**envelope(), "description": "x" * 110_000, "title": "y" * 64_000, "space": "z" * 64_000,
+                        "path": "w" * 64_000})

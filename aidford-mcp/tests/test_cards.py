@@ -227,3 +227,57 @@ def test_a_draft_is_tested_only_while_the_factory_builds_the_card(station):
         cards.try_edits(gateway(a), station, PROJECT, "CODE-900", "token = ghp_" + "a" * 36, wait=0)
     with pytest.raises(ValueError, match="wait"):
         cards.try_edits(gateway(a), station, PROJECT, "CODE-900", "draft", wait=101)
+
+
+def test_a_chat_reads_a_file_the_task_does_not_show_in_parts(station):
+    """CODE-201: aidford_read_file queues the path, the factory serves the file at the plan base, the chat reads it in
+    parts and learns whether its answer may change it."""
+    c = card(tags=["chatgpt-mcp"], lease="l" * 32)
+    a = Authority(c)
+    text = "".join("line %05d %s\n" % (n, "x" * 60) for n in range(1, 1501))  # about 105 kB
+    served = []
+
+    def sleep(_):  # the factory serves the read while the chat waits
+        for r in station.waiting_reads()["reads"]:
+            served.append(r["path"])
+            station.served(r["read_id"], {"read_id": r["read_id"], "result": {"path": r["path"], "base": "b" * 40, "text": text,
+                                                                              "lines": 1500, "editable": True}})
+    clock = iter(range(100)).__next__
+    out = cards.read_file(gateway(a), station, "Проекты/" + PROJECT, "CODE-900", "ui-preview\\app.js", wait=10, clock=clock, sleep=sleep)
+    assert out["status"] == "file" and out["path"] == "ui-preview/app.js" and served == ["ui-preview/app.js"], out
+    assert out["start_line"] == 1 and out["text"].startswith("line 00001") and len(out["text"]) <= cards.PART_CHARS
+    assert out["editable"] and "word for word" in out["next"] and "start_line=%d" % out["next_line"] in out["next"]
+    parts, start = [out["text"]], out["next_line"]
+    while start:
+        more = cards.read_file(gateway(a), station, PROJECT, "CODE-900", "ui-preview/app.js", start_line=start, wait=0)
+        assert more["start_line"] == start
+        parts.append(more["text"]); start = more["next_line"]
+    assert "".join(parts) == text and served == ["ui-preview/app.js"] and "end of the file" in more["next"]
+    with pytest.raises(ValueError, match="1500 lines"):
+        cards.read_file(gateway(a), station, PROJECT, "CODE-900", "ui-preview/app.js", start_line=1501, wait=0)
+
+
+def test_a_read_says_what_is_there_and_why_not(station):
+    a = Authority(card(tags=["chatgpt-mcp"], lease="l" * 32))
+    waiting = cards.read_file(gateway(a), station, PROJECT, "CODE-900", "", wait=0)
+    assert waiting["status"] == "reading" and waiting["retry_after"] == 15
+    answers = {"": {"path": "", "base": "b" * 40, "entries": ["calc.py", "tests"], "more": 0},
+               "tests/test_calc.py": {"path": "tests/test_calc.py", "base": "b" * 40, "text": "def test(): pass\n", "lines": 1,
+                                      "editable": False},
+               ".github/workflows/ci.yml": {"error": "This path is the owner's only; the factory does not read it"}}
+    for p in answers:
+        cards.read_file(gateway(a), station, PROJECT, "CODE-900", p, wait=0)
+    for r in station.waiting_reads()["reads"]:
+        station.served(r["read_id"], {"read_id": r["read_id"], "result": answers[r["path"]]})
+    root = cards.read_file(gateway(a), station, PROJECT, "CODE-900", "/", wait=0)
+    assert root["status"] == "folder" and root["entries"] == ["calc.py", "tests"]
+    test = cards.read_file(gateway(a), station, PROJECT, "CODE-900", "tests/test_calc.py", wait=0)
+    assert test["status"] == "file" and not test["editable"] and "takes no edits" in test["next"] and test["next_line"] is None
+    owner = cards.read_file(gateway(a), station, PROJECT, "CODE-900", ".github/workflows/ci.yml", wait=0)
+    assert owner["status"] == "not_read" and "owner's only" in owner["reason"]
+    idle = cards.read_file(gateway(Authority(card(execution="shaping"))), station, PROJECT, "CODE-900", "calc.py", wait=0)
+    assert idle["status"] == "not_available"
+    with pytest.raises(ValueError, match="wait"):
+        cards.read_file(gateway(a), station, PROJECT, "CODE-900", "calc.py", wait=101)
+    with pytest.raises(ValueError, match="start_line"):
+        cards.read_file(gateway(a), station, PROJECT, "CODE-900", "calc.py", start_line=0, wait=0)
