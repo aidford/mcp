@@ -158,3 +158,44 @@ def test_only_the_named_users_reach_the_socket(tmp_path, station):
     os.chmod(run, 0o777)
     with pytest.raises(PermissionError):
         st.listen(path, station, {os.getuid()})
+
+
+def test_a_draft_waits_for_the_factory_once_and_its_result_comes_back(station):
+    """CODE-194: aidford_try_edits queues a draft; the factory reads it on /v1/trials and posts the result."""
+    assert station.handle("GET", "/v1/capabilities")[1]["trials"] is True
+    t = station.trial(CARD, "### calc.py\n```python\nx = 1\n```", "owner / chat-one")
+    assert t["state"] == "queued" and t["card"] == CARD
+    assert station.trial(CARD, "### calc.py\n```python\nx = 1\n```", "owner / chat-one") == t  # one trial per draft
+    status, out = station.handle("GET", "/v1/trials")
+    assert status == 200 and out["trials"] == [{"trial_id": t["trial_id"], "card": CARD, "answer": "### calc.py\n```python\nx = 1\n```",
+                                                 "created": 1000.0}]
+    result = {"passed": False, "stage": "tests", "total": 1, "failed": ["test_mul"]}
+    assert station.handle("POST", "/v1/trials/" + t["trial_id"], {"trial_id": t["trial_id"], "result": result})[0] == 200
+    assert station.handle("POST", "/v1/trials/" + t["trial_id"], {"trial_id": t["trial_id"], "result": result})[0] == 200  # same again
+    assert station.handle("POST", "/v1/trials/" + t["trial_id"], {"trial_id": t["trial_id"], "result": {"passed": True}})[0] == 422
+    assert station.trial_state(t["trial_id"])["result"] == result and station.handle("GET", "/v1/trials")[1]["trials"] == []
+    # Asking again with the tested draft returns its result; it is never run twice.
+    assert station.trial(CARD, "### calc.py\n```python\nx = 1\n```", "owner / chat-one")["result"] == result
+
+
+def test_a_newer_draft_replaces_the_waiting_one_and_an_untested_draft_expires(station):
+    first = station.trial(CARD, "draft one", "chat")
+    second = station.trial(CARD, "draft two", "chat")
+    assert station.trial_state(first["trial_id"])["state"] == "replaced"
+    assert [x["trial_id"] for x in station.handle("GET", "/v1/trials")[1]["trials"]] == [second["trial_id"]]
+    station.now[0] += st.TRIAL_TTL + 1
+    gone = station.trial_state(second["trial_id"])
+    assert gone["state"] == "failed" and "did not test this draft" in gone["error"]
+    assert station.trial(CARD, "draft two", "chat")["state"] == "queued"  # asked again: waits once more
+
+
+def test_trials_are_bounded(station):
+    for n in range(st.TRIALS):
+        station.trial("card-%d" % n, "draft", "chat")
+    with pytest.raises(Refused, match="drafts to test already"):
+        station.trial("card-x", "draft", "chat")
+    with pytest.raises(Refused, match="empty"):
+        station.trial(CARD, " ", "chat")
+    assert station.handle("POST", "/v1/trials/" + "0" * 32, {"trial_id": "0" * 32, "result": {"passed": True}}) == (422, {"error": "No such trial"})
+    assert station.handle("POST", "/v1/trials/x", {"trial_id": "x", "result": {"passed": True}})[0] == 422
+    assert len(station.handle("GET", "/v1/trials")[1]["trials"]) == st.TRIAL_BATCH
