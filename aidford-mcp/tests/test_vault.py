@@ -59,6 +59,69 @@ def test_vault_reads_writes_and_searches_notes_outside_projects(tmp_path):
     assert a.search(VAULT, "  ") == []
 
 
+class VaultCore:
+    """A remote Core's /v1/vault on a local port: records each request, answers search with the given results, or
+    404 like a Core without the vault API."""
+    def __init__(self, results=None):
+        import http.server, threading
+        self.requests = []; outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append({"path": self.path, "auth": self.headers["Authorization"], "body": body})
+                out = json.dumps({"space": body["space_id"], "stamp": "s", "total": len(results or []),
+                                  "results": results or []}).encode()
+                self.send_response(404 if results is None else 200)
+                self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out)))
+                self.end_headers(); self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d/v1/spaces" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown(); self.server.server_close()
+
+
+class RemoteLike:
+    """The local registry seen as a remote Core: url and credential, as RemoteRegistry has them."""
+    def __init__(self, r, url):
+        self.r, self.url, self.credential = r, url, "memory-key"
+
+    def __getattr__(self, name):
+        return getattr(self.r, name)
+
+
+def test_vault_search_uses_cores_vault_api(tmp_path):
+    """The spaces search re-reads every note of the space before it answers (a minute of Core on the owner's vault),
+    so over a remote Core the vault search goes to Core's vault API; a Core without it (404) gets the spaces search."""
+    r, me, home = home_space(tmp_path)
+    a, _ = authority(tmp_path, r, me, {"Alpha": {"space": home.id, "path": P + "Alpha"}})
+    a.write(VAULT, NOTE, "Prefer short answers near the lighthouse.", "create")
+    hits = [{"path": P + "Alpha/Alpha.md", "excerpt": "lighthouse in a project"},
+            {"path": "Ключница/Note.md", "excerpt": "behind the keys"},
+            {"path": NOTE, "kind": "note", "title": "Working", "version": "v", "excerpt": "near the lighthouse"}]
+    core = VaultCore(hits)
+    try:
+        a.r = RemoteLike(r, core.url)
+        assert a.search(VAULT, "lighthouse") == [{"path": NOTE, "excerpt": "near the lighthouse"}]
+    finally:
+        core.close()
+    assert core.requests == [{"path": "/v1/vault", "auth": "Bearer memory-key",
+                              "body": {"operation": "search", "space_id": home.id, "query": "lighthouse",
+                                       "limit": canonical.VAULT_HITS}}]
+    old = VaultCore(None)
+    try:
+        a.r = RemoteLike(r, old.url)
+        assert [x["path"] for x in a.search(VAULT, "lighthouse")] == [NOTE]
+    finally:
+        old.close()
+    assert [x["path"] for x in old.requests] == ["/v1/vault"]
+
+
 def test_vault_refuses_closed_folders_and_project_notes(tmp_path):
     r, me, home = home_space(tmp_path)
     a, _ = authority(tmp_path, r, me, {"Alpha": {"space": home.id, "path": P + "Alpha"}})
