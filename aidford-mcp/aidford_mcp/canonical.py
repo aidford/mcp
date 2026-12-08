@@ -43,6 +43,8 @@ CLOSED_ANY=frozenset({"ключница"})
 CLOSED="closed to AI: System, Ключница and Ключи are not served"
 # Core's full-text search answers at most this many hits; project notes and closed folders are then left out.
 SEARCH_HITS=50
+# Core's vault API (PRJ-123, /v1/vault) answers up to 100 hits, the most it allows.
+VAULT_HITS=100
 def closed(path):
     """Whether a vault path is in a folder closed to AI (System, Ключница, Ключи)."""
     parts=[x.casefold() for x in path.split("/")]
@@ -318,19 +320,42 @@ class Authority:
                 if len(out)>=limit:break
         return out
     def _vault_search(self,query,limit):
-        """Core's full-text index of the home space (every term, whole words); project notes and closed folders
-        are left out of its first SEARCH_HITS hits."""
+        """Search the home space; project notes and closed folders are left out of Core's first hits. Over a remote
+        Core it is Core's vault API (_core_vault_search); a local Core, or one without that API, answers through the
+        spaces search."""
         home=self.vault()
         if not isinstance(query,str) or not query.strip():return []
-        rows=self.r.search(self.p,home,query,SEARCH_HITS) if hasattr(self.r,"search") else \
-            self.r.call("search",space_id=home,query=query,limit=SEARCH_HITS)
+        rows=self._core_vault_search(home,query)
+        if rows is None:
+            rows=self.r.search(self.p,home,query,SEARCH_HITS) if hasattr(self.r,"search") else                 self.r.call("search",space_id=home,query=query,limit=SEARCH_HITS)
+            rows=[{"path":row["ref"]["path"],"excerpt":row.get("excerpt","")} for row in rows]
         out=[]
         for row in rows:
-            path=row["ref"]["path"]
-            if vault_refusal(path) is not None:continue
-            out.append({"path":path,"excerpt":row.get("excerpt","")})
+            path=row["path"]
+            if not isinstance(path,str) or vault_refusal(path) is not None:continue
+            out.append({"path":path,"excerpt":row.get("excerpt") or ""})
             if len(out)>=limit:break
         return out
+    def _core_vault_search(self,home,query):
+        """Core's vault API search (PRJ-123): its index is keyed by file stat, so a search reads only the notes that
+        changed. The spaces search first re-reads and hashes every note of the space (memory.sync): for the owner's
+        vault, a minute of Core's one process on a small host, while the factory and Projects wait. None when this
+        is not a remote Core or that Core has no vault API (404); then the caller uses the spaces search."""
+        url=getattr(self.r,"url",None);credential=getattr(self.r,"credential",None)
+        if not (isinstance(url,str) and url.endswith("/v1/spaces") and isinstance(credential,str) and credential):return None
+        from urllib.error import HTTPError
+        from urllib.request import Request,build_opener
+        from aidford_core.remote import NoRedirect
+        body={"operation":"search","space_id":home,"query":query,"limit":VAULT_HITS}
+        req=Request(url[:-len("spaces")]+"vault",json.dumps(body,ensure_ascii=False).encode(),
+                    {"Content-Type":"application/json","Authorization":"Bearer "+credential})
+        try:
+            with build_opener(NoRedirect()).open(req,timeout=20) as r:out=json.load(r)
+        except HTTPError as e:
+            if e.code==404:return None
+            if e.code in (401,403):raise PermissionError("remote access denied") from None
+            raise ValueError("vault search failed") from None
+        return [{"path":x.get("path"),"excerpt":x.get("excerpt")} for x in out.get("results") or [] if isinstance(x,dict)]
     def write(self,project,path,text,mode,expected=None,signer=None):
         if project==VAULT:ref=self.vault_ref(path)
         else:ref=self.ref(project,path);self._notes_scope(project)
