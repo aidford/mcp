@@ -190,3 +190,40 @@ def test_one_card_at_a_time_is_said_while_waiting(station):
     station.create(envelope(busy, "l" * 32))
     out = cards.take(gateway(Authority(card(tags=["chatgpt-mcp"]), busy)), station, PROJECT, "CODE-900", wait=0)
     assert "[CODE-901] Busy" in out["queue"]
+
+
+def test_a_chat_tests_its_draft_through_the_factory_before_it_answers(station):
+    """CODE-194: aidford_try_edits queues the draft, waits for the factory's result and says what to do next."""
+    c = card(tags=["chatgpt-mcp"], lease="l" * 32)
+    a = Authority(c)
+    draft = "Готово.\n\n### calc.py\n```python\nx = 1\n```"
+    ticks = []
+
+    def sleep(_):  # the factory tests the draft while the chat waits
+        ticks.append(1)
+        t = station.waiting_trials()["trials"][0]
+        station.tested(t["trial_id"], {"trial_id": t["trial_id"], "result": {"passed": False, "stage": "tests", "total": 1,
+                                                                             "failed": ["test_mul"]}})
+    clock = iter(range(100)).__next__
+    out = cards.try_edits(gateway(a), station, "Проекты/" + PROJECT, "CODE-900", draft, wait=10, clock=clock, sleep=sleep)
+    assert out["status"] == "failed" and out["result"]["failed"] == ["test_mul"] and "Fix what failed" in out["next"], out
+    assert ticks == [1]
+    again = cards.try_edits(gateway(a), station, PROJECT, "CODE-900", draft, wait=0)
+    assert again["status"] == "failed" and again["trial_id"] == out["trial_id"]  # the same draft is not run twice
+    fresh = cards.try_edits(gateway(a), station, PROJECT, "CODE-900", draft + "\n", wait=0)
+    assert fresh["status"] == "testing" and fresh["retry_after"] == 30
+    t = station.waiting_trials()["trials"][0]
+    station.tested(t["trial_id"], {"trial_id": t["trial_id"], "result": {"passed": True, "stage": "tests", "total": 1, "failed": []}})
+    done = cards.try_edits(gateway(a), station, PROJECT, "CODE-900", draft + "\n", wait=0)
+    assert done["status"] == "passed" and "aidford_submit_edits" in done["next"]
+
+
+def test_a_draft_is_tested_only_while_the_factory_builds_the_card(station):
+    a = Authority(card(execution="shaping"))
+    out = cards.try_edits(gateway(a), station, PROJECT, "CODE-900", "draft", wait=0)
+    assert out["status"] == "not_available" and station.waiting_trials()["trials"] == []
+    a = Authority(card())
+    with pytest.raises(PermissionError, match="key or token"):
+        cards.try_edits(gateway(a), station, PROJECT, "CODE-900", "token = ghp_" + "a" * 36, wait=0)
+    with pytest.raises(ValueError, match="wait"):
+        cards.try_edits(gateway(a), station, PROJECT, "CODE-900", "draft", wait=101)

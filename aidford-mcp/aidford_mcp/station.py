@@ -10,6 +10,11 @@ The station keeps the tasks and answers of attempts the factory holds under a Co
 the cards, and the factory alone turns an answer into a candidate, runs the tests and CI, merges and asks for
 acceptance. A task no chat answers within JOB_TTL fails with the reason, so the factory blocks the card instead of
 holding it forever. This module needs no Core.
+
+CODE-194: the station also keeps the drafts chats ask the factory to test (aidford_try_edits). The factory reads the
+waiting drafts (GET /v1/trials), runs a card's acceptance tests on one in a free tick and posts the result back
+(POST /v1/trials/<id>); the chat reads it. The same draft of the same card is one trial. A draft the factory has not
+run within TRIAL_TTL fails with why.
 """
 from __future__ import annotations
 import hashlib
@@ -33,7 +38,7 @@ ARTIFACT = "aidford.git-candidate.v1"
 # The factory strips this line before it parses the answer (aidford_code.chatgpt_executor.PREFIXES).
 PREFIX = "ChatGPT answer through Aidford MCP (not independently verified):\n"
 CAPABILITIES = {"contract": CONTRACT, "idempotent_jobs": True, "cancellation": True, "handoff_mode": "mcp",
-                "stations": True, "git_candidate": True, "verbatim_tasks": True, "send_once": False}
+                "stations": True, "git_candidate": True, "verbatim_tasks": True, "send_once": False, "trials": True}
 ENVELOPE = frozenset({"id", "title", "description", "criteria", "version", "space", "path", "lease_id", "job_id", "artifact"})
 ACTIVE = ("queued", "running")
 ENDED = ("done", "cancelled", "failed")
@@ -44,6 +49,12 @@ TASK_CHARS = 120_000     # the factory's task text (it refuses more than 90 kB i
 ANSWER_BYTES = 100_000   # one answer, as Browser Handoff takes it
 BODY_BYTES = 300_000
 STATIONS = 8
+TRIAL_TTL = 30 * 60      # seconds a draft may wait for the factory to test it
+TRIAL_KEEP = 86400       # seconds a tested draft's result stays readable
+TRIALS = 8               # drafts waiting for the factory at a time
+TRIAL_BATCH = 4          # drafts the factory reads at a time
+RESULT_BYTES = 16_000
+TRIAL_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class Refused(ValueError):
@@ -86,6 +97,8 @@ class Station:
                       " card TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, error TEXT, by TEXT,"
                       " created REAL NOT NULL, updated REAL NOT NULL, taken REAL)")
             c.execute("CREATE INDEX IF NOT EXISTS jobs_card ON jobs(card, created)")
+            c.execute("CREATE TABLE IF NOT EXISTS trials(id TEXT PRIMARY KEY, card TEXT NOT NULL, answer TEXT NOT NULL,"
+                      " by TEXT, state TEXT NOT NULL, result TEXT, error TEXT, created REAL NOT NULL, updated REAL NOT NULL)")
         for p in (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
             try:
                 if p.exists():
@@ -106,6 +119,10 @@ class Station:
         c.execute("UPDATE jobs SET state='failed', error=?, updated=? WHERE state IN ('queued','running') AND created<?",
                   ("No ChatGPT chat answered this task through Aidford MCP within %g hours" % hours, self.clock(), self.clock() - self.ttl))
         c.execute("DELETE FROM jobs WHERE state IN ('done','cancelled','failed') AND updated<?", (self.clock() - KEEP,))
+        c.execute("UPDATE trials SET state='failed', error=?, updated=? WHERE state='queued' AND created<?",
+                  ("The factory did not test this draft within %d minutes: its slot was busy, or it is paused or stopped"
+                   % (TRIAL_TTL // 60), self.clock(), self.clock() - TRIAL_TTL))
+        c.execute("DELETE FROM trials WHERE state<>'queued' AND updated<?", (self.clock() - TRIAL_KEEP,))
 
     def _row(self, c, ident):
         r = c.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
@@ -199,6 +216,11 @@ class Station:
                              "reason": "No ChatGPT quota telemetry; a chat takes each task itself"}
             if method == "POST" and path == "/v1/jobs":
                 return 200, self.create(body)
+            if method == "GET" and path == "/v1/trials":
+                return 200, self.waiting_trials()
+            m = re.fullmatch(r"/v1/trials/([^/]+)", path)
+            if m and method == "POST":
+                return 200, self.tested(m[1], body)
             m = re.fullmatch(r"/v1/jobs/([^/]+)(/cancel|/send_once)?", path)
             if m and method == "GET" and not m[2]:
                 return 200, self.get(m[1])
@@ -278,6 +300,89 @@ class Station:
             c.execute("UPDATE jobs SET state='done', evidence=?, by=?, updated=?, taken=COALESCE(taken, ?) WHERE id=?",
                       (evidence, by, self.clock(), self.clock(), r["id"]))
             return self.view(self._row(c, r["id"]))
+
+
+    # CODE-194: drafts a chat asks the factory to test (aidford_try_edits).
+
+    @staticmethod
+    def answer_ok(answer):
+        if not isinstance(answer, str) or not answer.strip():
+            raise Refused("The answer is empty")
+        if len(answer.encode("utf-8")) > ANSWER_BYTES:
+            raise Refused("The answer is over %d kB: send only the edits, long files as SEARCH/REPLACE blocks" % (ANSWER_BYTES // 1000))
+
+    @staticmethod
+    def trial_view(r):
+        out = {"trial_id": r["id"], "state": r["state"], "card": r["card"], "created": r["created"], "updated": r["updated"]}
+        if r["state"] == "done":
+            out["result"] = json.loads(r["result"])
+        if r["error"]:
+            out["error"] = r["error"]
+        return out
+
+    def trial(self, card_id, answer, by):
+        """Queue a draft for the factory to test. The same draft of the same card is one trial: asking again returns
+        where it stands and never runs it twice; one that ran out of time, or was replaced, waits again. A newer draft
+        replaces the card's draft still waiting."""
+        self.answer_ok(answer)
+        card_id = str(card_id)
+        ident = hashlib.sha256((card_id + "\0" + answer).encode()).hexdigest()[:32]
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            old = c.execute("SELECT * FROM trials WHERE id=?", (ident,)).fetchone()
+            if old is not None and old["state"] in ("queued", "done"):
+                return self.trial_view(old)
+            now = self.clock()
+            c.execute("UPDATE trials SET state='replaced', updated=? WHERE card=? AND state='queued'", (now, card_id))
+            n = c.execute("SELECT COUNT(*) FROM trials WHERE state='queued'").fetchone()[0]
+            if n >= TRIALS:
+                raise Refused("The factory has %d drafts to test already; ask again in a few minutes" % n)
+            c.execute("INSERT OR REPLACE INTO trials(id, card, answer, by, state, result, error, created, updated)"
+                      " VALUES(?,?,?,?,'queued',NULL,NULL,?,?)", (ident, card_id, answer, by, now, now))
+            return self.trial_view(c.execute("SELECT * FROM trials WHERE id=?", (ident,)).fetchone())
+
+    def trial_state(self, ident):
+        if not isinstance(ident, str) or not TRIAL_ID.fullmatch(ident):
+            raise Refused("Invalid trial ID")
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            r = c.execute("SELECT * FROM trials WHERE id=?", (ident,)).fetchone()
+        if r is None:
+            raise Refused("No such trial")
+        return self.trial_view(r)
+
+    def waiting_trials(self):
+        """The factory's side: drafts waiting to be tested, oldest first."""
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            rows = c.execute("SELECT * FROM trials WHERE state='queued' ORDER BY created, rowid LIMIT ?", (TRIAL_BATCH,)).fetchall()
+        return {"trials": [{"trial_id": r["id"], "card": r["card"], "answer": r["answer"], "created": r["created"]} for r in rows]}
+
+    def tested(self, ident, body):
+        """The factory's result for a waiting draft. The same result again is no error."""
+        if not isinstance(ident, str) or not TRIAL_ID.fullmatch(ident) or not isinstance(body, dict) or body.get("trial_id") != ident:
+            raise Refused("Trial ID mismatch")
+        result = body.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("passed"), bool):
+            raise Refused("Invalid trial result")
+        raw = canonical(result)
+        if len(raw.encode()) > RESULT_BYTES:
+            raise Refused("Trial result exceeds size")
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            r = c.execute("SELECT * FROM trials WHERE id=?", (ident,)).fetchone()
+            if r is None:
+                raise Refused("No such trial")
+            if r["state"] == "done" and r["result"] == raw:
+                return self.trial_view(r)
+            if r["state"] != "queued":
+                raise Refused("This draft is not waiting to be tested (" + r["state"] + ")")
+            c.execute("UPDATE trials SET state='done', result=?, updated=? WHERE id=?", (raw, self.clock(), ident))
+            return self.trial_view(c.execute("SELECT * FROM trials WHERE id=?", (ident,)).fetchone())
 
 
 # The socket the factory talks to. Only the configured system users may connect (SO_PEERCRED); nothing else listens.
