@@ -46,7 +46,8 @@ OWNER_INSTRUCTIONS = (" This connection has the owner's full access, as in Proje
 # MCP-112: when this server runs the factory's ChatGPT station.
 STATION_INSTRUCTIONS = (" When the owner asks you to take a card and do it, call aidford_take_card(project, card): it returns the "
                         "factory's task for the card's current step; answer it in the chat as the task says, test the draft with "
-                        "aidford_try_edits until the card's acceptance tests pass, and hand the answer over with "
+                        "aidford_try_edits until the card's acceptance tests pass (read any other file of its repository with "
+                        "aidford_read_file), and hand the answer over with "
                         "aidford_submit_edits. The factory checks it, runs the tests and CI, merges and asks "
                         "for acceptance.")
 _current = threading.local()

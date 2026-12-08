@@ -362,7 +362,7 @@ def test_the_station_and_the_device_relay_side_by_side(tmp_path):
     station = Station(tmp_path / "state" / "station.sqlite")
     both = build_server(a, "remote-bot", "https://mcp.example.invalid", tmp_path / "state", identity(), RedirectPolicy([CALLBACK]),
                         devices=True, station=station)
-    cards = {"aidford_take_card", "aidford_submit_edits"}
+    cards = {"aidford_take_card", "aidford_submit_edits", "aidford_try_edits", "aidford_read_file"}
     assert cards | device_relay.TOOLS <= names(both) and not cards & device_relay.TOOLS and hasattr(both, "devices")
     assert both.devices.store.db.name != station.path.name
     devices_only = build_server(a, "remote-bot", "https://mcp.example.invalid", tmp_path / "plain", identity(),

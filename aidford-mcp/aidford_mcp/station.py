@@ -15,6 +15,11 @@ CODE-194: the station also keeps the drafts chats ask the factory to test (aidfo
 waiting drafts (GET /v1/trials), runs a card's acceptance tests on one in a free tick and posts the result back
 (POST /v1/trials/<id>); the chat reads it. The same draft of the same card is one trial. A draft the factory has not
 run within TRIAL_TTL fails with why.
+
+CODE-201: the station also keeps the files chats ask the factory to read (aidford_read_file), so a chat can change a
+file the step's task does not show. The factory reads the waiting reads (GET /v1/reads), serves each from the card's
+plan base in a free tick and posts the file back (POST /v1/reads/<id>); the chat reads it in parts. The same path of
+the same attempt is one read. A read the factory has not served within READ_TTL fails with why.
 """
 from __future__ import annotations
 import hashlib
@@ -38,7 +43,8 @@ ARTIFACT = "aidford.git-candidate.v1"
 # The factory strips this line before it parses the answer (aidford_code.chatgpt_executor.PREFIXES).
 PREFIX = "ChatGPT answer through Aidford MCP (not independently verified):\n"
 CAPABILITIES = {"contract": CONTRACT, "idempotent_jobs": True, "cancellation": True, "handoff_mode": "mcp",
-                "stations": True, "git_candidate": True, "verbatim_tasks": True, "send_once": False, "trials": True}
+                "stations": True, "git_candidate": True, "verbatim_tasks": True, "send_once": False, "trials": True,
+                "reads": True}
 ENVELOPE = frozenset({"id", "title", "description", "criteria", "version", "space", "path", "lease_id", "job_id", "artifact"})
 ACTIVE = ("queued", "running")
 ENDED = ("done", "cancelled", "failed")
@@ -47,7 +53,8 @@ JOB_TTL = 6 * 3600       # seconds a task may wait for a chat's answer
 KEEP = 30 * 86400        # seconds an ended task stays readable
 TASK_CHARS = 120_000     # the factory's task text (it refuses more than 90 kB itself)
 ANSWER_BYTES = 100_000   # one answer, as Browser Handoff takes it
-BODY_BYTES = 300_000
+JOB_BYTES = 300_000      # one factory task
+BODY_BYTES = 2_000_000   # one request: a file the factory serves for a read is the largest
 STATIONS = 8
 TRIAL_TTL = 30 * 60      # seconds a draft may wait for the factory to test it
 TRIAL_KEEP = 86400       # seconds a tested draft's result stays readable
@@ -55,6 +62,12 @@ TRIALS = 8               # drafts waiting for the factory at a time
 TRIAL_BATCH = 4          # drafts the factory reads at a time
 RESULT_BYTES = 16_000
 TRIAL_ID = re.compile(r"[0-9a-f]{32}")
+READ_TTL = 10 * 60       # seconds a read may wait for the factory to serve it
+READ_KEEP = 2 * 3600     # seconds a served file stays readable for the chat
+READS = 16               # reads waiting for the factory at a time
+READ_BATCH = 8           # reads the factory serves at a time
+READ_BYTES = 1_500_000   # one served file as JSON (the factory serves files of at most 250 kB)
+PATH_CHARS = 300
 
 
 class Refused(ValueError):
@@ -99,6 +112,8 @@ class Station:
             c.execute("CREATE INDEX IF NOT EXISTS jobs_card ON jobs(card, created)")
             c.execute("CREATE TABLE IF NOT EXISTS trials(id TEXT PRIMARY KEY, card TEXT NOT NULL, answer TEXT NOT NULL,"
                       " by TEXT, state TEXT NOT NULL, result TEXT, error TEXT, created REAL NOT NULL, updated REAL NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS reads(id TEXT PRIMARY KEY, card TEXT NOT NULL, path TEXT NOT NULL,"
+                      " by TEXT, state TEXT NOT NULL, result TEXT, error TEXT, created REAL NOT NULL, updated REAL NOT NULL)")
         for p in (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
             try:
                 if p.exists():
@@ -123,6 +138,10 @@ class Station:
                   ("The factory did not test this draft within %d minutes: its slot was busy, or it is paused or stopped"
                    % (TRIAL_TTL // 60), self.clock(), self.clock() - TRIAL_TTL))
         c.execute("DELETE FROM trials WHERE state<>'queued' AND updated<?", (self.clock() - TRIAL_KEEP,))
+        c.execute("UPDATE reads SET state='failed', error=?, updated=? WHERE state='queued' AND created<?",
+                  ("The factory did not serve this file within %d minutes: it is busy, paused or stopped" % (READ_TTL // 60),
+                   self.clock(), self.clock() - READ_TTL))
+        c.execute("DELETE FROM reads WHERE state<>'queued' AND updated<?", (self.clock() - READ_KEEP,))
 
     def _row(self, c, ident):
         r = c.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
@@ -157,7 +176,7 @@ class Station:
         if ident not in (first_job(p["id"], p["lease_id"]), retry_job(first_job(p["id"], p["lease_id"]))):
             raise Refused("Job ID does not belong to this card and lease")
         raw = canonical(p)
-        if len(raw.encode()) > BODY_BYTES:
+        if len(raw.encode()) > JOB_BYTES:
             raise Refused("Job exceeds size")
         digest = hashlib.sha256(raw.encode()).hexdigest()
         with self.db() as c:
@@ -221,6 +240,12 @@ class Station:
             m = re.fullmatch(r"/v1/trials/([^/]+)", path)
             if m and method == "POST":
                 return 200, self.tested(m[1], body)
+            if method == "GET" and path == "/v1/reads":
+                return 200, self.waiting_reads()
+            m = re.fullmatch(r"/v1/reads/([^/]+)", path)
+            if m and method == "POST":
+                r = self.served(m[1], body)  # no file back: the factory reads at most 1 MB per answer
+                return 200, {"read_id": r["read_id"], "state": r["state"]}
             m = re.fullmatch(r"/v1/jobs/([^/]+)(/cancel|/send_once)?", path)
             if m and method == "GET" and not m[2]:
                 return 200, self.get(m[1])
@@ -383,6 +408,84 @@ class Station:
                 raise Refused("This draft is not waiting to be tested (" + r["state"] + ")")
             c.execute("UPDATE trials SET state='done', result=?, updated=? WHERE id=?", (raw, self.clock(), ident))
             return self.trial_view(c.execute("SELECT * FROM trials WHERE id=?", (ident,)).fetchone())
+
+    # CODE-201: files a chat asks the factory to read (aidford_read_file).
+
+    @staticmethod
+    def read_view(r):
+        out = {"read_id": r["id"], "state": r["state"], "card": r["card"], "path": r["path"], "created": r["created"],
+               "updated": r["updated"]}
+        if r["state"] == "done":
+            out["result"] = json.loads(r["result"])
+        if r["error"]:
+            out["error"] = r["error"]
+        return out
+
+    def read(self, card_id, path, by, attempt=""):
+        """Queue a file (or folder) for the factory to serve at the card's plan base. The same path of the same attempt
+        (its lease) is one read: asking again returns where it stands, and a served file is read in parts without
+        asking the factory again. One that ran out of time waits again."""
+        if not isinstance(path, str) or len(path) > PATH_CHARS or "\x00" in path:
+            raise Refused("path: a path inside the repository of at most %d characters" % PATH_CHARS)
+        card_id = str(card_id)
+        ident = hashlib.sha256((card_id + "\0" + str(attempt) + "\0" + path).encode()).hexdigest()[:32]
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            old = c.execute("SELECT * FROM reads WHERE id=?", (ident,)).fetchone()
+            if old is not None and old["state"] in ("queued", "done"):
+                return self.read_view(old)
+            n = c.execute("SELECT COUNT(*) FROM reads WHERE state='queued'").fetchone()[0]
+            if n >= READS:
+                raise Refused("The factory has %d files to serve already; ask again in a minute" % n)
+            now = self.clock()
+            c.execute("INSERT OR REPLACE INTO reads(id, card, path, by, state, result, error, created, updated)"
+                      " VALUES(?,?,?,?,'queued',NULL,NULL,?,?)", (ident, card_id, path, by, now, now))
+            return self.read_view(c.execute("SELECT * FROM reads WHERE id=?", (ident,)).fetchone())
+
+    def read_state(self, ident):
+        if not isinstance(ident, str) or not TRIAL_ID.fullmatch(ident):
+            raise Refused("Invalid read ID")
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            r = c.execute("SELECT * FROM reads WHERE id=?", (ident,)).fetchone()
+        if r is None:
+            raise Refused("No such read")
+        return self.read_view(r)
+
+    def waiting_reads(self):
+        """The factory's side: reads waiting to be served, oldest first."""
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            rows = c.execute("SELECT * FROM reads WHERE state='queued' ORDER BY created, rowid LIMIT ?", (READ_BATCH,)).fetchall()
+        return {"reads": [{"read_id": r["id"], "card": r["card"], "path": r["path"], "created": r["created"]} for r in rows]}
+
+    def served(self, ident, body):
+        """The factory's answer to a waiting read: the file ({"text"}), the folder ({"entries"}) or why not
+        ({"error"}). The same answer again is no error."""
+        if not isinstance(ident, str) or not TRIAL_ID.fullmatch(ident) or not isinstance(body, dict) or body.get("read_id") != ident:
+            raise Refused("Read ID mismatch")
+        result = body.get("result")
+        if not isinstance(result, dict) or not (isinstance(result.get("text"), str) or isinstance(result.get("entries"), list)
+                                                or isinstance(result.get("error"), str)):
+            raise Refused("Invalid read result")
+        raw = canonical(result)
+        if len(raw.encode()) > READ_BYTES:
+            raise Refused("Read result exceeds size")
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            r = c.execute("SELECT * FROM reads WHERE id=?", (ident,)).fetchone()
+            if r is None:
+                raise Refused("No such read")
+            if r["state"] == "done" and r["result"] == raw:
+                return self.read_view(r)
+            if r["state"] != "queued":
+                raise Refused("This read is not waiting (" + r["state"] + ")")
+            c.execute("UPDATE reads SET state='done', result=?, updated=? WHERE id=?", (raw, self.clock(), ident))
+            return self.read_view(c.execute("SELECT * FROM reads WHERE id=?", (ident,)).fetchone())
 
 
 # The socket the factory talks to. Only the configured system users may connect (SO_PEERCRED); nothing else listens.
