@@ -121,6 +121,14 @@ Cloudflare configuration for the MCP hostname:
 2. A self-hosted Access application on path `/oauth/consent` only, policy: allow the owner's e-mail. Its audience tag goes to `AIDFORD_MCP_ACCESS_AUD`.
 3. No Access application may cover the rest of the hostname: `/mcp`, `/.well-known/*`, `/register`, `/token`, `/authorize` and `/revoke` are called by Anthropic and OpenAI servers without a browser session. Bot and WAF rules must let their published egress ranges reach this hostname.
 
+## The owner's vault (MCP-115)
+
+`aidford_memory` takes one more project name, `vault`: the owner's notes outside projects (for example `Знания/…`), anywhere in the memory key's own space (`home_space` in the policy, else the one space all policy projects share; with neither, `vault` is refused with that reason). It is no new key or grant: the memory key already reaches that space, and the owner's other assistants read and write it with his access. `vault` takes `read`, `search` and `write` (the same trusted check, signature and secret and personal-data guard as project notes). `list`, `brief` and `handoff`, cards, the change feed and `aidford_check` stay project-only, and `vault` refuses them with a clear message: listing the whole vault is too heavy, so notes are found with `search`, which is Core's full-text index of the space (every term, whole words) over its first 50 hits.
+
+- Project notes stay bound to their project: a `Проекты/<folder>/…` path under `vault` is refused with the project name to use, and a project still reaches only its own folder, so the policy's `exclude` keeps working.
+- Folders closed to AI are refused in every operation and left out of search: the top-level `System` folder (and the other hidden system folders Core never serves), `Ключи`, and a `Ключница` folder or note at any depth, as Core's vault API closes it.
+- `aidford_projects` lists `vault` after the projects with its meaning (or why it is unavailable), and `aidford_session` accepts it so a chat working in the vault can name itself. The name is reserved: a policy project named `vault` is refused, and a Core folder of that name is served as `vault · <space ID prefix>`.
+
 ## JARVIS parity (MCP-109)
 
 The JARVIS memory MCP gave every AI the owner's notes, boards and handoffs. Aidford keeps the same jobs on top of Core: notes are Core notes, cards are Core Work cards with an FSM, and the handoff is a per-project journal.
