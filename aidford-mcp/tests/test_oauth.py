@@ -136,12 +136,12 @@ class Memory:
         self.client = info
 
 
-def connect(url, browser, storage, action=lambda s: s.call_tool("ping", {})):
+def connect(url, browser, storage, action=lambda s: s.call_tool("ping", {}), *, callback="http://127.0.0.1:9/callback"):
     from mcp import ClientSession
     from mcp.client.auth import OAuthClientProvider
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.auth import OAuthClientMetadata
-    meta = OAuthClientMetadata(client_name="Fixture client", redirect_uris=["http://127.0.0.1:9/callback"],
+    meta = OAuthClientMetadata(client_name="Fixture client", redirect_uris=[callback],
                                grant_types=["authorization_code", "refresh_token"], response_types=["code"],
                                token_endpoint_auth_method="none")
     auth = OAuthClientProvider(url + "/mcp", meta, storage, browser.redirect, browser.callback, timeout=30)
@@ -417,3 +417,43 @@ def test_consent_page_checks(tmp_path):
         assert c.get(location, headers=owner_headers()).status_code == 400
         late = c.post(location.split("?")[0], headers=owner_headers(), data={**form, "decision": "approve"})
         assert late.status_code == 400
+
+
+def test_freebuff_loopback_redirect_policy():
+    rule = "http://127.0.0.1:*/mcp/oauth/callback"
+    policy = RedirectPolicy([rule, *oauth.DEFAULT_REDIRECTS])
+    for port in (1024, 18533, 49152, 65535):
+        url = f"http://127.0.0.1:{port}/mcp/oauth/callback"
+        assert policy.allows(url)
+        assert not RedirectPolicy().allows(url)
+    assert policy.allows("https://claude.ai/api/mcp/auth_callback")
+    for url in (
+        "http://127.0.0.1:0/mcp/oauth/callback",
+        "http://127.0.0.1:80/mcp/oauth/callback",
+        "http://127.0.0.1:65536/mcp/oauth/callback",
+        "http://127.0.0.1:01234/mcp/oauth/callback",
+        "http://localhost:54321/mcp/oauth/callback",
+        "http://127.0.0.2:54321/mcp/oauth/callback",
+        "http://127.0.0.1:54321/mcp/oauth/callback/other",
+        "http://127.0.0.1:54321/mcp/oauth/callback?x=1",
+        "http://127.0.0.1:54321/mcp/oauth/callback#x",
+        "http://127.0.0.1:54321@evil.invalid/mcp/oauth/callback",
+        "https://127.0.0.1:54321/mcp/oauth/callback",
+        "http://127.0.0.1:54321/other",
+    ):
+        assert not policy.allows(url), url
+    assert not policy.allows(rule)
+
+
+def test_freebuff_loopback_full_oauth(tmp_path):
+    rule = "http://127.0.0.1:*/mcp/oauth/callback"
+    callback = "http://127.0.0.1:54321/mcp/oauth/callback"
+    with Running(build_fixture(tmp_path, rule)) as srv:
+        store = Memory()
+        result = connect(srv.url, Browser(), store, callback=callback)
+        assert not result.isError and result.content[0].text == "pong"
+        assert list(map(str, store.client.redirect_uris)) == [callback]
+        assert srv.mcp.oauth.revoke_grant("all") == 1
+        with httpx.Client(trust_env=False) as c:
+            assert c.post(srv.url + "/mcp", json={}, headers={
+                "authorization": "Bearer " + store.tokens.access_token}).status_code == 401
