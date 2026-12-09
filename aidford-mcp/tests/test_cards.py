@@ -9,10 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from aidford_mcp import cards
-from aidford_mcp.station import PREFIX, Station, first_job, retry_job
+from aidford_mcp.station import DISPUTED, PREFIX, Station, first_job, retry_job
 
 PROJECT = "Demo"
 BOARD = "Проекты/Demo/Задачи/"
+PROBLEM = ("tests/test_per_109.py:161 looks for outbox dedupe update:1, but Store.queue (store.py:324) always "
+           "writes {key}:{part}, update:1:0")
 
 
 class Authority:
@@ -143,6 +145,39 @@ def test_the_answer_goes_to_the_factory_and_a_retry_comes_back_as_the_task(stati
     a.rows[other["path"]] = other
     with pytest.raises(ValueError, match="another card"):
         cards.submit(gateway(a), station, PROJECT, "CODE-901", retry["job_id"], answer)
+
+
+def test_a_plan_that_cannot_be_done_is_reported_instead_of_answered(station):
+    """CODE-208: PER-109's test looked for outbox key update:1 where Store.queue writes update:1:0; the chat could only
+    wait for another card. Its report ends the task with its words, which the factory reads as a disputed plan."""
+    c = card(tags=["chatgpt-mcp"], lease="l" * 32)
+    a = Authority(c)
+    station.create(envelope(c, "l" * 32))
+    out = cards.take(gateway(a), station, PROJECT, "CODE-900", wait=0)
+    assert "aidford_report_plan" in out["next"]
+    with pytest.raises(ValueError, match="40 characters"):
+        cards.report_plan(gateway(a), station, PROJECT, "CODE-900", out["job_id"], "test is wrong")
+    with pytest.raises(PermissionError, match="key or token"):
+        cards.report_plan(gateway(a), station, PROJECT, "CODE-900", out["job_id"], PROBLEM + " api_key = abcdef")
+    told = cards.report_plan(gateway(a), station, PROJECT, "CODE-900", out["job_id"], PROBLEM)
+    assert told["status"] == "reported" and "new plan" in told["next"]
+    job = station.handle("GET", "/v1/jobs/" + out["job_id"])[1]
+    assert job["state"] == "failed" and job["error"] == DISPUTED + " ".join(PROBLEM.split())
+    assert cards.report_plan(gateway(a), station, PROJECT, "CODE-900", out["job_id"], PROBLEM)["status"] == "reported"
+    with pytest.raises(ValueError, match="has ended"):
+        cards.submit(gateway(a), station, PROJECT, "CODE-900", out["job_id"], "Готово.")
+    with pytest.raises(ValueError, match="has ended"):
+        cards.report_plan(gateway(a), station, PROJECT, "CODE-900", out["job_id"], PROBLEM + " Also line 9.")
+
+
+def test_an_answered_task_is_not_reported(station):
+    c = card(tags=["chatgpt-mcp"], lease="l" * 32)
+    a = Authority(c)
+    station.create(envelope(c, "l" * 32))
+    out = cards.take(gateway(a), station, PROJECT, "CODE-900", wait=0)
+    cards.submit(gateway(a), station, PROJECT, "CODE-900", out["job_id"], "Готово.\n\n### calc.py\n```python\nX = 1\n```")
+    with pytest.raises(ValueError, match="already has an answer"):
+        cards.report_plan(gateway(a), station, PROJECT, "CODE-900", out["job_id"], PROBLEM)
 
 
 def test_an_earlier_attempts_task_is_never_handed_out(station):
