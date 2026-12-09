@@ -92,12 +92,17 @@ def private_file(path) -> None:
 
 
 class RedirectPolicy:
-    """Exact redirect URIs, or a prefix ending in '*' followed by one opaque path segment."""
+    """Exact redirects, opaque path prefixes, or explicitly enabled Freebuff loopback ports."""
 
     def __init__(self, entries=None):
         entries = [e.strip() for e in (DEFAULT_REDIRECTS if entries is None else entries) if e.strip()]
         if not entries:
             raise ValueError("at least one OAuth redirect URI is required")
+        # RFC 8252 native apps bind an available loopback port at runtime.
+        # Only this exact literal IP and callback path may use port matching.
+        native = "http://127.0.0.1:*/mcp/oauth/callback"
+        self.freebuff_loopback = native in entries
+        entries = [entry for entry in entries if entry != native]
         for entry in entries:
             u = urlsplit(entry.rstrip("*"))
             secure = u.scheme == "https" or (u.scheme == "http" and u.hostname in _LOOPBACK)
@@ -110,6 +115,10 @@ class RedirectPolicy:
         uri = str(uri)
         if uri in self.exact:
             return True
+        if self.freebuff_loopback:
+            match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/mcp/oauth/callback", uri)
+            if match and 1024 <= int(match[1]) <= 65535:
+                return True
         return any(uri.startswith(p) and _CALLBACK_ID.match(uri[len(p):]) for p in self.prefixes)
 
 

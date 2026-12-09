@@ -26,7 +26,7 @@ Start it with `aidford-mcp remote serve`. It is configured entirely by environme
 | `AIDFORD_MCP_ACCESS_TEAM` | `https://<team>.cloudflareaccess.com` |
 | `AIDFORD_MCP_ACCESS_AUD` | audience tag of the Access application on the consent path |
 | `AIDFORD_MCP_OWNER_EMAILS` | comma-separated e-mail(s) allowed to approve connections |
-| `AIDFORD_MCP_OAUTH_REDIRECTS` | optional override of the redirect allowlist |
+| `AIDFORD_MCP_OAUTH_REDIRECTS` | optional override of the redirect allowlist; add the literal `http://127.0.0.1:*/mcp/oauth/callback` to allow Freebuff Desktop's ephemeral loopback port (1024–65535). All existing callbacks must stay listed. |
 | `AIDFORD_MCP_DEVICES` | `on` to let the owner's enrolled devices attach (MCP-113, [Owner devices](DEVICE.md)); default off |
 | `AIDFORD_MCP_STATION_SOCKET` | optional: absolute path of the factory station's Unix socket (MCP-112), in a directory only this service may write, for example its systemd runtime directory |
 | `AIDFORD_MCP_STATION_PEER` | with the socket: the system user(s) of the factory service allowed to use it, comma-separated |
