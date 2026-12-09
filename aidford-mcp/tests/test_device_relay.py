@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 
@@ -264,7 +265,7 @@ def test_tools_are_for_the_owner_only(tmp_path, monkeypatch):
         assert refused["state"] == "refused" and refused["subject"] == "guest" and refused["client_name"] == "Fixture client"
 
 
-def test_one_call_at_a_time_kill_switch_and_detach(tmp_path):
+def test_read_during_command_kill_switch_and_detach(tmp_path):
     with Running(build(tmp_path)) as srv:
         device = enrolled(srv, tmp_path)
 
@@ -276,6 +277,7 @@ def test_one_call_at_a_time_kill_switch_and_detach(tmp_path):
             slow = asyncio.create_task(s.call_tool("laptop_run_command", {"command": SLEEP, "shell": SHELL, "timeout": 60}))
             await asyncio.sleep(2)
             busy = await s.call_tool("laptop_list_dir", {})
+            assert not slow.done()
             device.flag.write_text("off")  # the owner's kill switch on the laptop
             killed = await slow
             await asyncio.sleep(device_relay.ATTACH_GRACE + 1.5)
@@ -284,13 +286,13 @@ def test_one_call_at_a_time_kill_switch_and_detach(tmp_path):
 
         with Attached(device):
             busy, killed, detached, status = connect(srv.url, Browser(), Memory(), session)
-        assert busy.isError and "one call at a time" in busy.content[0].text
+        assert not busy.isError
         assert text(killed)["killed"] and text(killed)["exit_code"] is None
         assert detached.isError and "not attached" in detached.content[0].text
         assert status["devices"][0]["attached"] is False
         rows = srv.mcp.devices.store.audit_rows()
-        assert [r["state"] for r in rows] == ["refused", "refused", "killed"]  # refusals never reached the device
-        assert "not attached" in rows[0]["detail"] and "one call at a time" in rows[1]["detail"]
+        assert [r["state"] for r in rows] == ["refused", "succeeded", "killed"]
+        assert "not attached" in rows[0]["detail"]
 
 
 def test_undelivered_call_is_reported_and_audited(tmp_path, monkeypatch):
@@ -320,3 +322,67 @@ def test_admin_commands(tmp_path, capsys):
     assert device_relay.admin(tmp_path / "state", "device-revoke", None) == 2
     assert device_relay.admin(tmp_path / "state", "device-audit", "5") == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+def test_parallel_repos_and_queue(tmp_path):
+    work=tmp_path/"work"
+    for name in ("a","b"):
+        subprocess.run(["git","init",str(work/name)],check=True,capture_output=True)
+    (work/"log.txt").write_text("running")
+    delay="Start-Sleep -Seconds 5; echo ok" if SHELL=="pwsh" else "sleep 5; echo ok"
+    with Running(build(tmp_path)) as srv:
+        device=enrolled(srv,tmp_path)
+        async def session(s):
+            for _ in range(100):
+                if text(await s.call_tool("laptop_status",{}))["devices"][0]["attached"]:break
+                await asyncio.sleep(.1)
+            def run(name):
+                return asyncio.create_task(s.call_tool("laptop_run_command",
+                    {"command":delay,"cwd":str(work/name),"shell":SHELL,"parallel":True,"timeout":30}))
+            first,second=run("a"),run("b")
+            for _ in range(80):
+                state=text(await s.call_tool("laptop_status",{}))["devices"][0]
+                if state["running"]==2:break
+                await asyncio.sleep(.1)
+            assert state["running"]==2 and state["capacity"]==3
+            third=run("a")
+            read=await s.call_tool("laptop_read_file",{"path":"log.txt"})
+            assert text(read)["content"]=="running"
+            assert not first.done() and not second.done()
+            state=text(await s.call_tool("laptop_status",{}))["devices"][0]
+            assert state["queued"]==1
+            return [text(x) for x in await asyncio.gather(first,second,third)]
+        with Attached(device):
+            results=connect(srv.url,Browser(),Memory(),session)
+        assert all(r["exit_code"]==0 for r in results)
+        assert len({r["call_id"] for r in results})==3
+        assert all(r["state"]=="succeeded" for r in srv.mcp.devices.store.audit_rows())
+
+
+def test_legacy_device_queue_and_revocation(tmp_path,monkeypatch):
+    # Exercise the scheduler without the upgraded client.
+    monkeypatch.setattr(device_relay,"QUEUE_WAIT",5)
+    with Running(build(tmp_path)) as srv, httpx.Client(trust_env=False) as c:
+        device=enrolled(srv,tmp_path)
+        signed_post(c,srv,device,DEVICE_PATH+"/poll")
+        async def session(s):
+            first=asyncio.create_task(s.call_tool("laptop_run_command",{"command":"echo first","shell":SHELL}))
+            await asyncio.sleep(.15)
+            second=asyncio.create_task(s.call_tool("laptop_list_dir",{}))
+            await asyncio.sleep(.15)
+            st=text(await s.call_tool("laptop_status",{}))["devices"][0]
+            assert st["capacity"]==1 and st["queued"]>=1
+            def poll():
+                return signed_post(c,srv,device,DEVICE_PATH+"/poll")[0]
+            r=await asyncio.to_thread(poll)
+            call=r.json()["call"]
+            assert call["tool"]=="run_command"
+            await asyncio.to_thread(signed_post,c,srv,device,DEVICE_PATH+"/result",{"call_id":call["id"],"result":{"exit_code":0}})
+            assert text(await first)["exit_code"]==0
+            # Revoked authorization must not be dispatched from an existing queue.
+            srv.mcp.devices.grant_valid=lambda grant:False
+            await asyncio.to_thread(poll)
+            out=await second
+            assert out.isError and "revoked" in out.content[0].text
+        connect(srv.url,Browser(),Memory(),session)
+        assert sorted(r["state"] for r in srv.mcp.devices.store.audit_rows())==["cancelled","succeeded"]

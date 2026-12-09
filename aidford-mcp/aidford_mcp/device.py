@@ -10,7 +10,7 @@ Rails that live here, so the server cannot override them:
 - the kill switch: `device disable` writes a flag file; the device then stops
   polling, refuses calls and kills a running command within a second.
   `device stop` ends the process;
-- one call at a time, a timeout per command (default 120 s, at most 600 s)
+- a bounded pool, repository-scoped mutation locks, a timeout per command (default 120 s, at most 600 s)
   that kills the whole process tree, and 64 KiB kept per output stream;
 - the file tools never touch this device's own folder (its key and switch).
 
@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -41,6 +42,7 @@ from .process import background_process_options, background_python
 DEVICE_PATH = "/device"
 SCHEME = "AidfordDevice"
 TOKEN_TTL = 60
+DEVICE_CAPACITY = 3
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 600
 MAX_COMMAND = 8000  # characters; PowerShell's encoded command must fit a Windows command line
@@ -126,6 +128,7 @@ class Device:
         self.lock_path = self.home / "device.lock"
         self.pid_path = self.home / "device.pid"
         self._key = None
+        self._log_lock = threading.Lock()
 
     def config(self) -> dict:
         try:
@@ -212,6 +215,9 @@ class Device:
         self.log(entry)
 
     def log(self, entry) -> None:
+        with self._log_lock:self._log(entry)
+
+    def _log(self, entry) -> None:
         try:
             self.home.mkdir(parents=True, exist_ok=True)
             if self.log_path.exists() and self.log_path.stat().st_size > LOG_LIMIT:
@@ -349,6 +355,10 @@ class Executor:
         self.workdir = Path(workdir)
         self.disabled = disabled
         self.output_cap = output_cap
+        self._condition = threading.Condition()
+        self._repositories = set()
+        self._exclusive = False
+        self._exclusive_waiters = 0
 
     def handle(self, call: dict) -> dict:
         tool, args = call.get("tool"), call.get("args")
@@ -359,11 +369,54 @@ class Executor:
         if tool not in handlers or not isinstance(args, dict):
             return {"error": f"unknown call {tool!r}"}
         try:
-            return handlers[tool](**args)
+            args=dict(args)
+            if tool in ("read_file","list_dir"):return handlers[tool](**args)
+            parallel=args.pop("parallel",False) if tool=="run_command" else False
+            duration=args.get("timeout",DEFAULT_TIMEOUT) if tool=="run_command" else 60
+            if type(duration) is not int or not 1<=duration<=MAX_TIMEOUT:
+                raise ValueError("invalid timeout")
+            deadline=time.monotonic()+duration
+            if parallel is True:
+                cwd=self.resolve(args.get("cwd")).resolve()
+                if not args.get("cwd") or not cwd.is_dir():raise ValueError("parallel requires a Git repository cwd")
+                git=subprocess.run(["git","rev-parse","--path-format=absolute","--git-common-dir"],cwd=cwd,
+                    capture_output=True,text=True,timeout=min(5,duration),check=True,**background_process_options())
+                repository=os.path.normcase(str((cwd / git.stdout.strip()).resolve()))
+            else:repository=None
+            with self._mutation(repository,deadline):
+                if tool=="run_command":
+                    args["timeout"]=max(1,int(deadline-time.monotonic()))
+                return handlers[tool](**args)
         except TypeError as e:
             return {"error": f"invalid arguments: {e}"}
         except Exception as e:
             return {"error": f"{type(e).__name__}: {e}"}
+
+    @contextmanager
+    def _mutation(self,repository,deadline):
+        # A caller's declaration coordinates trusted owner shells; it is not a
+        # sandbox. Resolve Git common-dir to serialize linked worktrees too.
+        with self._condition:
+            if repository is None:self._exclusive_waiters+=1
+            try:
+                while self._exclusive or (bool(self._repositories) if repository is None else
+                        self._exclusive_waiters or repository in self._repositories or len(self._repositories)>=DEVICE_CAPACITY-1):
+                    if self.disabled():raise PermissionError("device disabled; nothing ran")
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:raise TimeoutError("repository queue deadline; nothing ran")
+                    self._condition.wait(min(.2,remaining))
+                if self.disabled():raise PermissionError("device disabled; nothing ran")
+                if time.monotonic()>=deadline:raise TimeoutError("repository queue deadline; nothing ran")
+                if repository is None:self._exclusive=True
+                else:self._repositories.add(repository)
+            finally:
+                if repository is None:self._exclusive_waiters-=1
+        try:yield
+        finally:
+            with self._condition:
+                if repository is None:self._exclusive=False
+                else:self._repositories.remove(repository)
+                self._condition.notify_all()
 
     def resolve(self, path) -> Path:
         if path is None or path == "":
@@ -555,7 +608,7 @@ def running_pid(device: Device):
 
 
 def run(device: Device, stop: threading.Event | None = None, http=None) -> int:
-    """Poll the server and run what comes, one call at a time, until stopped."""
+    """Poll the server; use bounded concurrent workers only after negotiation."""
     import httpx
     if not device.enrolled():
         _say("This device is not enrolled: run 'aidford-mcp device enroll --server https://<mcp-host>' first.")
@@ -567,27 +620,33 @@ def run(device: Device, stop: threading.Event | None = None, http=None) -> int:
             return 1
         executor = Executor(device.home, device.workdir(), device.disabled)
         info = {"name": device.config().get("name"), "platform": sys.platform, "version": _version(),
-                "workdir": str(executor.workdir), "shells": available_shells()}
+                "workdir": str(executor.workdir), "shells": available_shells(),"capacity":DEVICE_CAPACITY}
         own = http is None
         http = http or httpx.Client(timeout=httpx.Timeout(POLL_TIMEOUT, connect=15))
         device.log("started")
         state = {"backoff": 1, "quiet": None}
+        pool=ThreadPoolExecutor(max_workers=DEVICE_CAPACITY,thread_name_prefix="aidford-device")
+        futures=set()
         try:
             while not stop.is_set():
                 try:
-                    _serve_once(device, http, executor, info, stop, state)
+                    futures={f for f in futures if not f.done()}
+                    if len(futures)>=DEVICE_CAPACITY:
+                        wait(futures,timeout=.2,return_when=FIRST_COMPLETED);continue
+                    _serve_once(device, http, executor, info, stop, state,pool,futures)
                 except Exception as e:  # a windowless process has nobody to show a traceback to: log and go on
                     device.log(f"error: {type(e).__name__}: {e}")
                     stop.wait(state["backoff"])
                     state["backoff"] = min(60, state["backoff"] * 2)
         finally:
+            pool.shutdown(wait=True)
             if own:
                 http.close()
             device.log("stopped")
     return 0
 
 
-def _serve_once(device: Device, http, executor: Executor, info: dict, stop: threading.Event, state: dict) -> None:
+def _serve_once(device: Device, http, executor: Executor, info: dict, stop: threading.Event, state: dict, pool=None, futures=None) -> None:
     """One poll and, when a call comes, its execution and result."""
     import httpx
 
@@ -625,9 +684,15 @@ def _serve_once(device: Device, http, executor: Executor, info: dict, stop: thre
             raise TypeError
     except (ValueError, KeyError, TypeError):
         return
-    result = executor.handle(call)
-    device.record(call, result)
-    deliver(device, http, call.get("id"), result, stop)
+    def finish():
+        result = executor.handle(call)
+        device.record(call, result)
+        deliver(device, http, call.get("id"), result, stop)
+    # A legacy relay ignores advertised capacity. Keep its original serial
+    # behavior until the signed-device poll endpoint acknowledges capacity.
+    if pool is not None and r.headers.get("X-Aidford-Device-Capacity")=="3":
+        futures.add(pool.submit(finish))
+    else:finish()
 
 
 def deliver(device: Device, http, call_id, result: dict, stop: threading.Event) -> bool:
