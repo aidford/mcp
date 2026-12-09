@@ -61,14 +61,17 @@ def register(mcp,g,execution=True):
     """Canonical Core tools. execution=False (remote mode) leaves out the job tools: no shell exists there."""
     if g.authority is None:return
     @mcp.tool()
-    def aidford_memory(project:str,operation:str,path:str|None=None,text:str|None=None,mode:str="append",version:str|None=None,query:str="",section:str|None=None)->dict:
+    def aidford_memory(project:str,operation:str,path:str|None=None,text:str|None=None,mode:str="append",version:str|None=None,query:str="",section:str|None=None,data_b64:str|None=None,include_data:bool=False,include_text:bool=False)->dict:
         """Read and write the owner's notes in the canonical Core. project is a name from aidford_projects for that
         project's notes (paths inside «Проекты/<project>/»), or "vault" for his notes outside projects, anywhere else in
         his vault (for example «Знания/…» or «Поток/…»): use "vault" to record what the owner asks you to remember
         there. "vault" takes read, search and write; list, brief and handoff need a project. Folders closed to AI
         (System, Ключница, Ключи) are refused. Operations: list, brief, search (query), read (path, optional section),
         write (path, text, mode create, replace or append; replace needs the version read), handoff (text). Use
-        aidford_card for task changes."""
+        aidford_card for task changes. For original attachments: asset_search (query name/path), asset_read
+        (path; metadata and SHA-256 by default, include_data=true for original base64 bytes or include_text=true for UTF-8 text), asset_write
+        (path, data_b64, mode create or replace with version). Trusted sessions only; 256 KiB chat
+        transfer limit. Use the file UI for larger originals. No extra permission is granted."""
         a=g.authority;binding=a.binding(project)
         if operation=="list":result=a.list(project)
         elif operation=="brief":result=a.brief(project)
@@ -77,6 +80,12 @@ def register(mcp,g,execution=True):
         elif operation=="write":
             if not g.trusted:raise PermissionError("trusted worker only")
             result=a.write(project,path,text,mode,version,signer=signer(g))
+        elif operation in ("asset_search","asset_read","asset_write"):
+            if not g.trusted:raise PermissionError("trusted worker only")
+            from . import file_access
+            if operation=="asset_search":result=file_access.search(a,project,query)
+            elif operation=="asset_read":result=file_access.read(a,project,path,include_data,include_text)
+            else:result=file_access.write(a,project,path,data_b64,mode,version)
         elif operation=="handoff":
             if not g.trusted:raise PermissionError("trusted worker only")
             result=a.handoff(project,text,signer=signer(g))
