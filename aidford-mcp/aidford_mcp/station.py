@@ -20,6 +20,11 @@ CODE-201: the station also keeps the files chats ask the factory to read (aidfor
 file the step's task does not show. The factory reads the waiting reads (GET /v1/reads), serves each from the card's
 plan base in a free tick and posts the file back (POST /v1/reads/<id>); the chat reads it in parts. The same path of
 the same attempt is one read. A read the factory has not served within READ_TTL fails with why.
+
+CODE-208: a chat that took a task may end it with a report instead of an answer (aidford_report_plan): the card's
+plan cannot be done as it stands, in the chat's words. The task fails with DISPUTED and those words; the factory
+(aidford_code.chatgpt_executor reads that prefix) parks the card and its planner hands the words to the brain with
+the next plan.
 """
 from __future__ import annotations
 import hashlib
@@ -47,6 +52,8 @@ CAPABILITIES = {"contract": CONTRACT, "idempotent_jobs": True, "cancellation": T
                 "reads": True}
 ENVELOPE = frozenset({"id", "title", "description", "criteria", "version", "space", "path", "lease_id", "job_id", "artifact"})
 ACTIVE = ("queued", "running")
+DISPUTED = "Plan disputed by the executor: "  # CODE-208: aidford_code.chatgpt_executor.DISPUTED reads this
+PROBLEM_MIN, PROBLEM_CHARS = 40, 1500     # CODE-208: a report says what is wrong and where, in at most this much
 ENDED = ("done", "cancelled", "failed")
 PHASES = {"queued": "waiting_for_chat", "running": "taken", "done": "answered", "cancelled": "cancelled", "failed": "expired"}
 JOB_TTL = 6 * 3600       # seconds a task may wait for a chat's answer
@@ -326,6 +333,28 @@ class Station:
                       (evidence, by, self.clock(), self.clock(), r["id"]))
             return self.view(self._row(c, r["id"]))
 
+
+    def dispute(self, ident, problem, by):
+        """CODE-208: the chat that took the task ends it with why its plan cannot be done as it stands; the factory
+        reads the task as failed with DISPUTED and those words. The same report again is no error."""
+        text = " ".join(str(problem or "").split())
+        if len(text) < PROBLEM_MIN:
+            raise Refused("Say what in the plan is wrong and where (a test or file path and line, and what is there "
+                          "instead): %d characters at least" % PROBLEM_MIN)
+        error = DISPUTED + text[:PROBLEM_CHARS]
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._expire(c)
+            r = self._row(c, job_id(ident))
+            if r["state"] == "failed" and r["error"] == error:
+                return self.view(r)
+            if r["state"] == "done":
+                raise Refused("This task already has an answer; the factory is checking it")
+            if r["state"] not in ACTIVE:
+                raise Refused("This task has ended (" + r["state"] + "); take the card again for its current task")
+            c.execute("UPDATE jobs SET state='failed', error=?, by=?, updated=?, taken=COALESCE(taken, ?) WHERE id=?",
+                      (error, by, self.clock(), self.clock(), r["id"]))
+            return self.view(self._row(c, r["id"]))
 
     # CODE-194: drafts a chat asks the factory to test (aidford_try_edits).
 

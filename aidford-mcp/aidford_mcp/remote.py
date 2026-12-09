@@ -49,7 +49,8 @@ STATION_INSTRUCTIONS = (" When the owner asks you to take a card and do it, call
                         "aidford_try_edits until the card's acceptance tests pass (read any other file of its repository with "
                         "aidford_read_file), and hand the answer over with "
                         "aidford_submit_edits. The factory checks it, runs the tests and CI, merges and asks "
-                        "for acceptance.")
+                        "for acceptance. When the plan itself cannot be done (a test asserts what the code never does), "
+                        "report it with aidford_report_plan instead of answering.")
 _current = threading.local()
 
 
