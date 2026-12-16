@@ -234,7 +234,7 @@ class Station:
             if "?" in path or "#" in path:
                 return 400, {"error": "Query refused"}
             if method == "GET" and path == "/v1/capabilities":
-                return 200, dict(CAPABILITIES)
+                return 200, {**CAPABILITIES, "executor_trials": getattr(self, "executor_grants", None) is not None}
             if method == "GET" and path == "/v1/ready":
                 return 200, self.ready()
             if method == "GET" and path == "/v1/quota":
@@ -242,6 +242,16 @@ class Station:
                              "reason": "No ChatGPT quota telemetry; a chat takes each task itself"}
             if method == "POST" and path == "/v1/jobs":
                 return 200, self.create(body)
+            external = getattr(self, "executor_grants", None)
+            if external is not None:
+                if method == "GET" and path == "/v1/executor-trials":
+                    return 200, external.factory_waiting()
+                ext = re.fullmatch(r"/v1/executor-trials/([0-9a-f]{32})", path)
+                if ext and method == "POST":
+                    try:
+                        return 200, external.factory_tested(ext[1], body)
+                    except (ValueError, PermissionError):
+                        return 422, {"error": "External trial no longer authorized"}
             if method == "GET" and path == "/v1/trials":
                 return 200, self.waiting_trials()
             m = re.fullmatch(r"/v1/trials/([^/]+)", path)
@@ -307,6 +317,8 @@ class Station:
             c.execute("BEGIN IMMEDIATE")
             self._expire(c)
             r = self._row(c, job_id(ident))
+            if r["by"] == "executor:freebuff":
+                raise Refused("Job is assigned to the external executor")
             if r["state"] == "queued":
                 c.execute("UPDATE jobs SET state='running', by=?, taken=?, updated=? WHERE id=?", (by, self.clock(), self.clock(), r["id"]))
             return self.view(self._row(c, r["id"]))
@@ -323,6 +335,8 @@ class Station:
             c.execute("BEGIN IMMEDIATE")
             self._expire(c)
             r = self._row(c, job_id(ident))
+            if r["by"] == "executor:freebuff":
+                raise Refused("Job is assigned to the external executor")
             if r["state"] == "done":
                 if r["evidence"] != evidence:
                     raise Refused("This task already has an answer; the factory is checking it")
@@ -346,6 +360,8 @@ class Station:
             c.execute("BEGIN IMMEDIATE")
             self._expire(c)
             r = self._row(c, job_id(ident))
+            if r["by"] == "executor:freebuff":
+                raise Refused("Job is assigned to the external executor")
             if r["state"] == "failed" and r["error"] == error:
                 return self.view(r)
             if r["state"] == "done":

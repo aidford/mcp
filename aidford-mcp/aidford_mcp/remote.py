@@ -194,6 +194,13 @@ class RemoteConfig:
         if self.station_socket and not self.station_peers:
             raise ValueError("AIDFORD_MCP_STATION_PEER (the factory's system user) is required with AIDFORD_MCP_STATION_SOCKET")
 
+        external = env.get("AIDFORD_MCP_EXTERNAL_EXECUTORS", "").strip().lower()
+        if external not in {"", "off", "on"}:
+            raise ValueError("AIDFORD_MCP_EXTERNAL_EXECUTORS must be on or off")
+        self.external = external == "on"
+        if self.external and not self.station_socket:
+            raise ValueError("External executors require the factory station")
+
     @property
     def resource(self):
         return self.public_url + "/mcp"
@@ -207,7 +214,7 @@ def _role(authority, actor):
         return None
 
 
-def build_server(authority, actor, public_url, state_dir, identity, redirects=None, devices=False, station=None):
+def build_server(authority, actor, public_url, state_dir, identity, redirects=None, devices=False, station=None, external=False):
     """Owner-protected FastMCP with the Core tools; authority is a core-only canonical.Authority.
 
     devices=True adds the owner's attached devices (device_relay.py). With a station (MCP-112) a chat also takes
@@ -277,7 +284,37 @@ def build_server(authority, actor, public_url, state_dir, identity, redirects=No
         register_owner(tools, gateway)
 
     mcp.gateway = gateway
+    if external:
+        if station is None:
+            raise ValueError("External executors require the factory station")
+        from .executor_grants import ExecutorGrants
+        from .executor_http import build_executor_server, combine
+        station.executor_grants = ExecutorGrants(station, live=lambda job: external_live(authority, job))
+        executor = build_executor_server(station.executor_grants, public_url)
+        owner_app = mcp.streamable_http_app
+        mcp.streamable_http_app = lambda: combine(mcp, executor, owner_app())
     return mcp
+
+
+def external_live(authority, job):
+    """Fail closed against current Core identity, lease and owner review tags."""
+    import time
+    matches = [(name, row) for name, row in authority.projects().items()
+               if row["space"] == job["space"] and job["path"].startswith(row["path"] + "/")]
+    if not matches:
+        return False
+    name, row = max(matches, key=lambda pair: len(pair[1]["path"]))
+    if name in {"Aidford Personal", "Продслужба", "ТЗПС", "vault"}:
+        return False
+    card = authority.card(name, job["path"])
+    lease = card.get("lease") or {}
+    tags = {str(t).strip().casefold() for t in card.get("tags") or []}
+    return bool(card.get("id") == job["card"] and card.get("mode") == "bot"
+                and card.get("execution") == "running" and lease.get("id") == job["lease_id"]
+                and lease.get("expires", 0) > time.time()
+                and tags & {"freebuff-mcp", "исполнитель:freebuff-mcp"}
+                and "external-reviewed" in tags
+                and not tags & {"private", "приватно", "личное"})
 
 
 def _authority(config):
@@ -336,6 +373,26 @@ def main(action: str, grant: str | None = None, env=os.environ) -> int:
             return 2
         print(json.dumps({"revoked": provider.revoke_grant(grant)}))
         return 0
+    if action in ("executor-issue", "executor-revoke"):
+        if not config.external or not grant:
+            print("External executors must be enabled; pass a reviewed packet file or job ID", file=sys.stderr)
+            return 2
+        from .executor_grants import ExecutorGrants
+        from .station import Station
+        authority = _authority(config)
+        store = ExecutorGrants(Station(config.state / "station.sqlite"),
+                               live=lambda job: external_live(authority, job))
+        if action == "executor-revoke":
+            print(json.dumps({"revoked": store.revoke(grant)}))
+            return 0
+        if not sys.stdout.isatty():
+            print("Issue grants only from a private interactive terminal", file=sys.stderr)
+            return 2
+        packet = json.loads(Path(grant).read_text(encoding="utf-8"))
+        if not isinstance(packet, dict) or set(packet) != {"job_id", "task", "files", "ttl"}:
+            raise ValueError("Expected a reviewed packet with job_id, task, files, ttl")
+        print(store.issue(packet["job_id"], "freebuff", packet["task"], packet["files"], ttl=packet["ttl"]))
+        return 0
     if action in ("devices", "device-revoke", "device-audit"):
         from .device_relay import admin
         return admin(config.state, action, grant)
@@ -349,9 +406,10 @@ def main(action: str, grant: str | None = None, env=os.environ) -> int:
         # MCP-112: the factory hands ChatGPT's tasks to this station; it lives as long as this service.
         from .station import Station, listen, peers
         station = Station(config.state / "station.sqlite")
-        listen(config.station_socket, station, peers(config.station_peers))
     mcp = build_server(_authority(config), config.actor, config.public_url, config.state, identity, config.redirects,
-                       config.devices, station)
+                       config.devices, station, config.external)
+    if station is not None:
+        listen(config.station_socket, station, peers(config.station_peers))
     import uvicorn
     # Loopback only: the tunnel connector is the single way in.
     uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=config.port, proxy_headers=False,

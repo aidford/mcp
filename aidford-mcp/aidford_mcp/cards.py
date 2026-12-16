@@ -148,6 +148,8 @@ def take(g, station, project, name, wait=WAIT, clock=time.monotonic, sleep=time.
                      "tells you), then ask again.")
     if card.get("trashed_at") or card.get("closed"):
         return ended(project, card, "The card is archived or in the trash.", "Pick another card.")
+    if tags(card) & {"freebuff-mcp", "исполнитель:freebuff-mcp"}:
+        return ended(project, card, "This card is reserved for Freebuff.", "Use the owner-approved executor grant.")
     state = card.get("execution")
     job = station.latest(card["id"])
     if state == "running" and job and ours(card, job):

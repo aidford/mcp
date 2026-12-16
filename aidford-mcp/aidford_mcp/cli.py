@@ -342,7 +342,7 @@ def args_parser():
     p.add_argument("--data",help="required except for remote")
     sub=p.add_subparsers(dest="command",required=True)
     remote=sub.add_parser("remote",help="Owner-only remote MCP over Core: Streamable HTTP with OAuth, no repository or shell; configured by AIDFORD_MCP_* environment")
-    remote.add_argument("action",choices=["serve","check","grants","revoke","devices","device-revoke","device-audit"])
+    remote.add_argument("action",choices=["serve","check","grants","revoke","devices","device-revoke","device-audit","executor-issue","executor-revoke"])
     remote.add_argument("grant",nargs="?",help="grant ID or 'all' (revoke); device ID, name or 'all' (device-revoke); row count (device-audit)")
     device=sub.add_parser("device",add_help=False,help="This computer as an attached device of the owner's remote MCP; see 'device --help'")
     device.add_argument("args",nargs=argparse.REMAINDER)

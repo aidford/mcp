@@ -17,7 +17,7 @@ def setup(tmp_path):
     now = [1000]
     station = Station(tmp_path / "station.sqlite", clock=lambda: now[0])
     job = create(station)
-    grants = ExecutorGrants(station, clock=lambda: now[0])
+    grants = ExecutorGrants(station, live=lambda job: True, clock=lambda: now[0])
     token = grants.issue(job, "freebuff", "Reviewed public task", {"src/a.py": "print(1)"}, ttl=60)
     return now, station, job, grants, token
 
@@ -61,7 +61,12 @@ def test_revocation_and_expiry(setup):
 
 def test_new_attempt_or_other_executor_denies_access(setup):
     _, station, job, grants, token = setup
-    station.take(job, "owner-chat")
+    from aidford_mcp.station import Refused
+    with pytest.raises(Refused):
+        station.take(job, "owner-chat")
+    with pytest.raises(Refused):
+        station.submit(job, "not the assigned executor", "owner-chat")
+    grants.live = lambda job: False
     with pytest.raises(PermissionError):
         grants.task(token)
 
