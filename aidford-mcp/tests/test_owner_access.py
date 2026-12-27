@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_core.memory import Conflict
 from aidford_core.remote import RemoteRegistry
 from aidford_core.spaces import NoteRef, Principal, SpaceRegistry

@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_mcp import canonical
 
 def test_worker_uses_explicit_authority(tmp_path,monkeypatch):

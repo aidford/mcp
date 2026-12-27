@@ -2,6 +2,7 @@ import json,time
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_core.spaces import SpaceRegistry,Principal,NoteRef
 from aidford_core.memory import Conflict
 from aidford_core.work import Tracker

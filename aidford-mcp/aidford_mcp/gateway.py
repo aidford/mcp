@@ -12,8 +12,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from aidford_core.workspace import Workspace
-from aidford_core.gates import git
+from .local.workspace import Workspace
+from .local.gates import git
 from .process import background_process_options, background_python
 
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "unknown"}
@@ -218,6 +218,17 @@ def worker(root,id):
         state="unknown"; detail=str(e); code=None
     update("UPDATE jobs SET state=?,exit_code=?,detail=?,heartbeat=? WHERE id=?",(state,code,detail,time.time(),id))
 
+def owner_authority(gateway,registry):
+    """Owner mode, where an Aidford Core service holds notes and cards, is active only when its policy file or
+    environment asks for it. Standalone use never needs that service or its package."""
+    wanted=os.environ.get("AIDFORD_REQUIRE_CANONICAL_MEMORY")=="1" or os.environ.get("AIDFORD_MEMORY_AUTHORITY")
+    if not wanted and not (registry and (Path(registry).parent/"canonical-memory-authority.json").is_file()):return None
+    try:from .canonical import from_gateway
+    except ModuleNotFoundError as e:
+        if (e.name or "").split(".")[0]!="aidford_core":raise
+        raise PermissionError("owner mode needs the private aidford-core package; no local fallback") from e
+    return from_gateway(gateway,registry)
+
 class Gateway:
     def __init__(self,workspace,session,registry=None,trusted_runtime=False,external_runtime=True):
         self.workspaces={workspace.project:workspace}
@@ -230,8 +241,7 @@ class Gateway:
             for name,entry in config.items():
                 if name in self.workspaces: raise ValueError("duplicate workspace")
                 self.workspaces[name]=Workspace(entry["repo"],name,entry["data"])
-        from .canonical import from_gateway
-        self.authority=from_gateway(self,registry)
+        self.authority=owner_authority(self,registry)
     def signer(self):
         """Name that signs notes and handoffs written through this server."""
         return self.session.id
@@ -275,7 +285,7 @@ class Gateway:
     def context(self,project=None,query="",budget=16000,chat_id=None):
         if not 2000<=budget<=100000: raise ValueError("invalid context budget")
         w=self.workspace(project)
-        from aidford_core.dna import ProjectIndex
+        from .local.dna import ProjectIndex
         index=ProjectIndex(w)
         head=git(w.repo,"rev-parse","HEAD")
         contracts=[{"id":r["id"],"status":r["status"],"holder":r["holder"]} for r in w.state.list()]
@@ -303,7 +313,7 @@ class Gateway:
         candidates=[("recent_runs",self.runs(project)),("memory",self.authority.brief(w.project) if self.authority else w.memory.brief(w.project)),
                     ("sessions",w.state.sessions()[:15]),("changes",list(reversed(events)))]
         if query:
-            candidates.insert(0,("search",self.authority.search(w.project,query,20) if self.authority else [r for r in w.memory.search(query,20) if r["path"].startswith(f"Проекты/{w.project}/")]))
+            candidates.insert(0,("search",self.authority.search(w.project,query,20) if self.authority else [r for r in w.memory.search(query,20) if r["path"].startswith(w.memory.layout.project(w.project))]))
             candidates.insert(1,("code",index.search(query,10)))
         omitted=[]
         for k,v in candidates:

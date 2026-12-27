@@ -2,8 +2,8 @@ import asyncio,os,secrets,socket,subprocess,sys,time
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
-from aidford_core.workspace import Workspace
-from aidford_core.gates import git
+from aidford_mcp.local.workspace import Workspace
+from aidford_mcp.local.gates import git
 
 def test_real_http_sessions(tmp_path):
     r=tmp_path/"repo";r.mkdir()
