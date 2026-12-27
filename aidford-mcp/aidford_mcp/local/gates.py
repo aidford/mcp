@@ -194,6 +194,7 @@ def sandbox_kind():
 def pytest_run(repo, paths, timeout):
     """(exit code, output tail, junit cases) of pytest in repo, run as sandbox_kind() says."""
     repo=Path(repo).resolve()
+    _interpreter()  # a wrong configured interpreter is a gate error on every system
     bwrap=_bwrap() if LINUX else None
     with tempfile.TemporaryDirectory(prefix="aidford-junit-",ignore_cleanup_errors=True) as td:
         scratch=Path(td).resolve()
