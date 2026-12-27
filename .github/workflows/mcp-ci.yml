@@ -52,6 +52,17 @@ jobs:
         if: runner.os != 'Linux'
         working-directory: aidford-mcp
         run: python -m pytest -q -p no:cacheprovider -rfEs tests/test_standalone.py tests/test_stdio.py tests/test_gateway.py tests/test_http.py tests/test_compact_cards.py tests/test_privacy.py
+      - name: Install as a user does and set up a project
+        shell: bash
+        run: |
+          python -m pip install -q uv
+          uv tool install -q ./aidford-mcp
+          export PATH="$(uv tool dir --bin):$PATH"
+          mkdir -p "$RUNNER_TEMP/my project" && cd "$RUNNER_TEMP/my project"
+          git init -q && git config user.name CI && git config user.email ci@example.invalid
+          echo "answer = 42" > app.py && git add . && git commit -qm base
+          aidford-mcp setup
+          aidford-mcp status
 
   # Job-level conditions cannot read secrets, so this job tells whether the
   # repository has a CORE_DEPLOY_KEY. Without one the full suite below is
