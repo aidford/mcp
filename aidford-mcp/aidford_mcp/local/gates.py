@@ -98,7 +98,7 @@ def _interpreter():
         code="import json,sys;import pytest;print(json.dumps(['%d.%d'%sys.version_info[:2],[sys.prefix,sys.exec_prefix,sys.base_prefix,sys.base_exec_prefix]]))"
         try:p=subprocess.run([python,"-I","-c",code],capture_output=True,stdin=subprocess.DEVNULL,timeout=60,**background_process_options())
         except (OSError,subprocess.TimeoutExpired) as e:raise GateError(TEST_PYTHON+" does not start: "+python) from e
-        if p.returncode:raise GateError(TEST_PYTHON+" needs pytest installed: "+python)
+        if p.returncode:raise GateError(TEST_PYTHON+" cannot import pytest: "+python+": "+p.stderr.decode(errors="replace").strip()[-300:])
         version,prefixes=json.loads(p.stdout)
         _probed[python]=(version,tuple(prefixes))
     return _probed[python]

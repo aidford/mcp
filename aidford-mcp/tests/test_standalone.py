@@ -112,7 +112,7 @@ def test_tests_run_with_the_projects_own_interpreter(tmp_path,monkeypatch):
     (site/"only_here.py").write_text("VALUE=42\n")
     (repo/"tests"/"test_app.py").write_text("import only_here\ndef test_value(): assert only_here.VALUE==42\n")
     if not first_run._has_pytest(python):pytest.skip("no pytest for the second interpreter")
-    if gates.LINUX and str(Path(installed.__file__).parents[1]) not in (sys.prefix,) and not gates.find_bwrap():pytest.skip("bubblewrap missing")
+    if gates.LINUX and not gates.find_bwrap():pytest.skip("bubblewrap missing")
     code,out,_=gates.pytest_run(repo,["tests/test_app.py"],60)
     assert code!=0
     if gates.LINUX:
@@ -121,6 +121,7 @@ def test_tests_run_with_the_projects_own_interpreter(tmp_path,monkeypatch):
         source=Path(installed.__file__).parents[1]
         for name in ("pytest","_pytest","pluggy","iniconfig","packaging","pygments"):
             if (source/name).is_dir():shutil.copytree(source/name,site/name,dirs_exist_ok=True)
+        if (source/"py.py").is_file():shutil.copy(source/"py.py",site/"py.py")
         (site/"tests-tools.pth").unlink()
     monkeypatch.setenv(gates.TEST_PYTHON,str(python))
     code,out,cases=gates.pytest_run(repo,["tests/test_app.py"],60)
