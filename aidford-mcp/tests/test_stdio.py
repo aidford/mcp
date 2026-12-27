@@ -1,6 +1,6 @@
 import sys, subprocess, json, queue, threading, os
-from aidford_core.workspace import Workspace
-from aidford_core.gates import git
+from aidford_mcp.local.workspace import Workspace
+from aidford_mcp.local.gates import git
 
 def test_real_mcp_to_integrated_commit(tmp_path):
     repo=tmp_path/"repo"; repo.mkdir()

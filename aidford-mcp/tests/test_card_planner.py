@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_mcp.canonical import Authority
 from aidford_mcp.canonical_tools import register
 

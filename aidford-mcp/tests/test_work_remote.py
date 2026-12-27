@@ -1,6 +1,7 @@
 import json,hashlib,socket,threading,time
 from types import SimpleNamespace
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_core.spaces import SpaceRegistry,Principal
 from aidford_core.service import make_app
 from aidford_core.work import Tracker

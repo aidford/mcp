@@ -1,6 +1,7 @@
 """Remote MCP over Core (MCP-108): only Core tools, behind owner OAuth."""
 import json
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_core.spaces import SpaceRegistry, Principal
 from aidford_core.work import Tracker
 from aidford_mcp.canonical import Authority

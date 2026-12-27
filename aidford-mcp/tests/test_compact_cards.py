@@ -24,7 +24,7 @@ def test_card_paging_preserves_identity_and_omits_history():
 
 def test_context_keeps_compact_cards_and_explicit_continuation(tmp_path):
     from test_gateway import make
-    from aidford_core.contracts import SessionContract
+    from aidford_mcp.local.contracts import SessionContract
     w=make(tmp_path,"Demo")
     g=Gateway(w,SessionContract(id="observer1",provider="chatgpt",project="Demo",role="observer"))
     cards=[{"path":f"project/tasks/{i}.md","title":f"Card {i}","version":str(i),

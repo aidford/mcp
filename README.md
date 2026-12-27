@@ -1,93 +1,85 @@
 # Aidford MCP
 
-Give ChatGPT access to your local Git project, persistent project memory, and tools to edit code and run tests. Changes are isolated until you review and merge them.
+Give Claude a memory for your project and a safe way to change its code. It runs on your computer, for one Git project at a time.
 
-**Requires:** Windows, Git, Python 3.11+, and a ChatGPT account with custom MCP write access. [Check eligibility](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) first: Free is not supported by the documented full MCP integration. A compatible local stdio client is an alternative.
+- **Memory:** notes, decisions, task cards and handoffs that every new chat can read, so work continues where the last chat stopped.
+- **Tasks with proof:** Claude proposes a change and its test, you approve it, Claude writes it in a separate copy, and the tests must fail before the change and pass after it.
+- **Independent acceptance:** a second chat, not the one that wrote the code, accepts or rejects the result. Only you merge it.
+
+No Aidford account, server or paid service is needed. Other MCP clients that start a local program work too, ChatGPT included.
+
+**Setting this up with Claude?** Give it [docs/SETUP-WITH-CLAUDE.md](docs/SETUP-WITH-CLAUDE.md) and it will do the steps below with you.
 
 ## 1. Install
 
-```powershell
-git clone https://github.com/aidford/mcp.git
-cd mcp
-powershell -NoProfile -File .\aidford-mcp\install.ps1
-$mcp = "$env:LOCALAPPDATA\AidfordMCP\venv\Scripts\aidford-mcp.exe"
+You need [Git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/getting-started/installation/). The same command works on Windows, macOS and Linux:
+
+```
+uv tool install "aidford-mcp @ git+https://github.com/aidford/mcp#subdirectory=aidford-mcp"
 ```
 
-The installer installs the canonical Core revision from CORE_REVISION using existing Git access. Alternatively pass -CoreSource pointing to a clean checkout of that revision. No vendored Core copy is maintained.
+If the `aidford-mcp` command is not found afterwards, run `uv tool update-shell` and open a new terminal. `pipx install` with the same address works as well.
 
-## 2. Connect your project
+On Linux, verified tasks also need the bubblewrap sandbox, for example `sudo apt install bubblewrap`.
 
-```powershell
-$repo = "C:\work\my-app"
-$data = "C:\work\my-app-memory"
-& $mcp --repo $repo --project MyApp --data $data init
-& $mcp --repo $repo --project MyApp --data $data index
+## 2. Set up your project
+
+In the folder of your Git project:
+
+```
+aidford-mcp setup
 ```
 
-Use a trusted Git repository and a separate memory folder.
+It creates `~/.aidford-mcp/<project>` for the notes and task state, indexes the code and prints how to connect Claude. It changes nothing in your project. When the project has a `.venv` with pytest, the tests of your tasks run with it.
 
-## 3. Connect ChatGPT
+## 3. Connect Claude
 
-1. Create a private tunnel in [OpenAI Platform settings](https://platform.openai.com/settings/organization/tunnels), associated with your ChatGPT workspace.
-2. Download [tunnel-client](https://github.com/openai/tunnel-client/releases/latest). Configure your runtime API credential locally (Tunnels Read + Use), following the [official guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
-3. Run in PowerShell, replacing YOUR_TUNNEL_ID:
+**Claude Code:** run the `claude mcp add` command that setup printed, in the project folder, and start a new chat.
 
-```powershell
-$cmd = "`"$mcp`" --repo `"$repo`" --project MyApp --data `"$data`" serve --session chatgpt1"
-tunnel-client init --sample sample_mcp_stdio_local --profile aidford --tunnel-id YOUR_TUNNEL_ID --mcp-command $cmd
-tunnel-client doctor --profile aidford --explain
-tunnel-client run --profile aidford
+**Claude Desktop:** copy the `aidford` entry from `~/.aidford-mcp/<project>/claude-worker.json` into `mcpServers` of its configuration file and restart it.
+
+Then ask: "Call aidford_context and tell me what you know about this project."
+
+## 4. A task from start to finish
+
+1. Ask Claude: "Propose a contract named `retry-fix` that stops duplicate orders when a payment is retried, with a failing pytest test and the smallest scope."
+2. Read the proposal and approve exactly that version:
+
+   ```
+   aidford-mcp proposal retry-fix
+   aidford-mcp approve retry-fix DIGEST
+   ```
+
+   Approval commits the new test to your current branch. Your project must have no uncommitted changes.
+3. Ask Claude: "Claim retry-fix, implement it, submit it and save a handoff." It works in a separate copy of the project.
+4. Open a second chat with the reviewer command that setup printed and ask: "Review retry-fix against its goal." That chat has only the reviewing server, so it cannot be the one that wrote the code. You can also review it yourself: `aidford-mcp review retry-fix SHA --reason "Read the diff and the tests"`.
+5. Merge it: `aidford-mcp integrate retry-fix`.
+
+`aidford-mcp status` shows all tasks and their state.
+
+## Limits
+
+- Tasks are verified with Python and pytest only. Memory, search and reading work for any language.
+- The tests a model wrote run in a bubblewrap sandbox on Linux, without network or your files. On Windows and macOS there is no sandbox: they run with your user's rights and a cleaned environment, so read a proposal before you approve it.
+- Notes are plain Markdown files on your disk. What a chat reads through this server goes to the AI service you use. Do not store passwords or keys in notes; obvious ones are refused.
+- `serve --trusted-runtime` gives the client a shell with your user's rights. It is off by default.
+
+## Update and remove
+
+```
+uv tool upgrade aidford-mcp
+claude mcp remove aidford
+uv tool uninstall aidford-mcp
 ```
 
-4. In ChatGPT: **Plugins → + → Add custom MCP server → Tunnel**. Select your tunnel, configure authentication, create the plugin.
-5. Start a chat with the plugin enabled: "Call memory_brief and identify my project."
+Your notes stay in `~/.aidford-mcp`. Delete that folder yourself if you no longer want them.
 
-Keep the tunnel running. If custom MCP is unavailable, use a compatible local MCP client with the same subprocess command. Tunnel setup on a new ChatGPT account remains untested.
+## More
 
-## 4. Example: fix a production race condition
+- [ChatGPT and several projects](docs/BROWSER-CHATGPT.md): the tunnel connection, long jobs, checkpoints and resume.
+- **Local HTTP client:** set a random `AIDFORD_MCP_HTTP_TOKEN` of at least 32 characters, never commit it, and run `aidford-mcp serve --transport streamable-http --port 8000`. The client connects to `http://127.0.0.1:8000/mcp` with that bearer token. It listens on this computer only. Use a separate instance, port and token for each client.
+- **Syntax index for TypeScript, JavaScript, Rust and Kotlin:** install `aidford-mcp[analysis]` instead of `aidford-mcp`.
+- [Browser tools](aidford-mcp/BROWSER.md), optional.
+- [Remote owner server](docs/REMOTE.md), [owner devices](docs/DEVICE.md) and [owner mode](docs/OWNER.md) are the maintainers' own setup. The remote server and owner mode need a private Aidford Core service.
 
-Send ChatGPT:
-
-> Inspect concurrent payment retries. Propose a contract named retry-fix to prevent duplicate orders, with a failing pytest test and the smallest source scope. Do not edit the checkout.
-
-Review the proposed code and exact digest locally:
-
-```powershell
-& $mcp --repo $repo --project MyApp --data $data proposal retry-fix
-& $mcp --repo $repo --project MyApp --data $data approve retry-fix PROPOSAL_DIGEST
-```
-
-Then tell ChatGPT:
-
-> Claim retry-fix. Implement the fix without changing the API or tests. Start candidate verification, poll candidate_status, report RED/GREEN evidence and save a handoff.
-
-The MCP can search code and notes, edit a scoped worktree, verify tests and retain progress across sessions. After reviewing the actual candidate diff and evidence:
-
-```powershell
-& $mcp --repo $repo --project MyApp --data $data review retry-fix CANDIDATE_SHA --reason "Reviewed diff and tests"
-& $mcp --repo $repo --project MyApp --data $data integrate retry-fix
-```
-
-**Preview:** one trusted Git project per instance, Python/pytest gates, local owner approval. Tests run with local user permissions, not in a security sandbox. The development example is illustrative; local MCP-to-Git and asynchronous verification were tested, but the ChatGPT connection was not.
-
-## Local HTTP clients (optional)
-
-The default transport is stdio. To connect a local Streamable HTTP client, set a
-random ASCII bearer credential of at least 32 characters in your local
-AIDFORD_MCP_HTTP_TOKEN environment variable (never commit it), then run
-the same serve command with --transport streamable-http --port 8000.
-Configure the client with http://127.0.0.1:8000/mcp and that bearer credential.
-Use a separate instance, port, credential and session ID for each client identity.
-The listener is loopback-only; this is not a public OAuth endpoint. For remote
-ChatGPT use a supported secure tunnel with its own authorization and stdio.
-To reach project memory and cards from Claude or ChatGPT without the laptop,
-run the Core-only remote mode with OAuth on the Core host: see
-[Remote owner MCP](docs/REMOTE.md). To let the owner's connectors run a command
-on the laptop through that remote MCP, attach the laptop as a device, with no
-inbound port: see [Owner devices](docs/DEVICE.md).
-session_ping, session_registry and session_events expose confirmed activity
-and cursor-based events, not inferred online presence.
-
-## Browser-first gateway
-
-See [Browser ChatGPT gateway](docs/BROWSER-CHATGPT.md) for the 0.3.0 multi-project context, execution, checkpoint and resume workflow.
+MIT licensed.

@@ -1,8 +1,32 @@
-# Browser ChatGPT gateway (0.3.0)
+# Browser ChatGPT gateway
 
 ChatGPT is the reasoning engine. Aidford is the deterministic execution, memory,
 coordination and evidence layer. No API model, subscription or swarm invocation
 is required by this gateway.
+
+## Connect ChatGPT
+
+ChatGPT needs an account with custom MCP write access; [check eligibility](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+first. Set the project up as the [README](../README.md) says, then, on Windows:
+
+1. Create a private tunnel in [OpenAI Platform settings](https://platform.openai.com/settings/organization/tunnels), associated with your ChatGPT workspace.
+2. Download [tunnel-client](https://github.com/openai/tunnel-client/releases/latest). Configure your runtime API credential locally (Tunnels Read + Use), following the [official guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
+3. Run in PowerShell, replacing YOUR_TUNNEL_ID:
+
+```powershell
+$mcp = (Get-Command aidford-mcp).Source
+$repo = "C:\work\my-app"
+$data = "$HOME\.aidford-mcp\my-app"
+$cmd = "`"$mcp`" --repo `"$repo`" --project my-app --data `"$data`" serve --session chatgpt1"
+tunnel-client init --sample sample_mcp_stdio_local --profile aidford --tunnel-id YOUR_TUNNEL_ID --mcp-command $cmd
+tunnel-client doctor --profile aidford --explain
+tunnel-client run --profile aidford
+```
+
+4. In ChatGPT: **Plugins → + → Add custom MCP server → Tunnel**. Select your tunnel, configure authentication, create the plugin.
+5. Start a chat with the plugin enabled: "Call aidford_context and identify my project."
+
+Keep the tunnel running. This connection has not been tested on a new ChatGPT account.
 
 ## Start a new chat
 1. Call aidford_projects, then aidford_context(project, query).

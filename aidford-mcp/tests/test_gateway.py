@@ -1,8 +1,8 @@
 import sys,time
 import pytest
-from aidford_core.workspace import Workspace
-from aidford_core.contracts import SessionContract
-from aidford_core.gates import git
+from aidford_mcp.local.workspace import Workspace
+from aidford_mcp.local.contracts import SessionContract
+from aidford_mcp.local.gates import git
 from aidford_mcp.gateway import Gateway,Runtime
 
 def make(tmp_path,name):

@@ -3,12 +3,18 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "aidford-mcp"
-version = "0.3.0"
-description = "Standalone project-scoped MCP development tools"
+version = "0.4.0"
+description = "Project memory, scoped coding tasks and independent acceptance for Claude and other MCP clients"
+readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["aidford-core==0.4.10", "mcp>=1.30,<2", "anyio>=4.5,<5", "pyjwt[crypto]>=2.10,<3"]
+# pytest runs the acceptance tests of a task, so it is needed at run time.
+# The owner and remote modes also need the private aidford-core package of
+# CORE_REVISION, installed by hand. It is not on PyPI: do not list it here.
+dependencies = ["mcp>=1.30,<2", "anyio>=4.5,<5", "pyjwt[crypto]>=2.10,<3", "pydantic>=2,<3", "PyYAML>=6,<7", "pytest>=8,<10"]
 [project.optional-dependencies]
 browser = ["playwright>=1.49,<2"]
+analysis = ["tree-sitter==0.27.0", "tree-sitter-typescript==0.23.2", "tree-sitter-javascript==0.25.0", "tree-sitter-rust==0.24.2", "tree-sitter-kotlin==1.1.0"]
+test = ["httpx>=0.28,<1"]
 [project.scripts]
 aidford-mcp = "aidford_mcp.cli:main"
 [tool.setuptools.packages.find]

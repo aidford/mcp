@@ -1,6 +1,7 @@
 """JARVIS memory parity on Core (MCP-109)."""
 import asyncio, json, time
 import pytest
+pytest.importorskip("aidford_core", reason="owner and remote modes need the private Core package")
 from aidford_core.spaces import SpaceRegistry, Principal, NoteRef
 from aidford_core.work import Tracker
 from aidford_mcp.canonical import Authority
